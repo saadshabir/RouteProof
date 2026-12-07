@@ -19,6 +19,8 @@ from normalize import (ObservationError, compare, normalize_kernel,
                        normalize_ospf, normalize_zebra, require)
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / "tools"))
+from build_provenance import build_cache, git_tracks_sources, source_checkout
 
 
 class InfrastructureError(RuntimeError):
@@ -371,13 +373,23 @@ def execute_live(scenario, mapping, expected, output, commands, options):
     return report
 
 
-def source_manifest():
+def checkout_provenance(root, commands):
+    if root is None:
+        return {"source_root": None, "source_hashes": None, "git_revision": None, "git_status": None}
     extensions = {".py", ".cpp", ".hpp", ".json", ".yaml", ".md", ".cmake", ".txt"}
-    files = [ROOT / "CMakeLists.txt", ROOT / "CMakePresets.json", ROOT / "README.md"]
+    files = [root / "CMakeLists.txt", root / "CMakePresets.json"]
+    if (root / "README.md").is_file():
+        files.append(root / "README.md")
     for folder in ("tools", "labs", "include", "src", "app", "cmake", "schemas", "tests", "examples", "docs"):
-        files.extend(p for p in (ROOT / folder).rglob("*") if p.is_file() and p.suffix in extensions)
-    files = sorted(set(files))
-    return {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest() for path in files}
+        files.extend(p for p in (root / folder).rglob("*") if p.is_file() and p.suffix in extensions)
+    hashes = {str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted(files)}
+    revision = status = None
+    if git_tracks_sources(root, hashes, lambda argv: commands.run(argv, allowed=(0, 128))):
+        git = ["git", "-C", str(root)]
+        revision = commands.run([*git, "rev-parse", "--verify", "HEAD"], allowed=(0, 128)).strip() or None
+        if revision:
+            status = commands.run([*git, "status", "--porcelain", "--untracked-files=normal"])
+    return {"source_root": str(root), "source_hashes": hashes, "git_revision": revision, "git_status": status}
 
 
 def parse_args(argv=None):
@@ -431,15 +443,15 @@ def main(argv=None):
             mapping = generate(scenario, output / "lab", options.image, name, allow_unpinned=options.generate_only)
         except ValueError as error:
             raise InvalidLabInput(str(error)) from error
-        manifest = {"schema_version": 1, "mode": "generate_only" if options.generate_only else "live",
-                    "source_root": str(ROOT), "binary_path": binary,
+        harness = checkout_provenance(ROOT, commands)
+        source_root = source_checkout(build_cache(Path(binary)))
+        checkout = harness if source_root == ROOT else checkout_provenance(source_root, commands)
+        manifest = {"schema_version": 2, "mode": "generate_only" if options.generate_only else "live",
+                    **checkout, "harness": harness, "binary_path": binary,
                     "scenario_sha256": expected["scenario_sha256"], "result_sha256": expected["canonical_sha256"],
                     "binary_sha256": hashlib.sha256(Path(binary).read_bytes()).hexdigest(),
-                    "source_hashes": source_manifest(),
                     "generated_hashes": {str(p.relative_to(output)): hashlib.sha256(p.read_bytes()).hexdigest()
                                          for p in sorted((output / "lab").rglob("*")) if p.is_file()},
-                    "git_revision": commands.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"]).strip(),
-                    "git_status": commands.run(["git", "-C", str(ROOT), "status", "--porcelain"]),
                     "image": options.image,
                     "image_pin_status": "unverified_candidate" if options.generate_only else "provided_digest",
                     "lab_name": name, "frr_version": FRR_VERSION, "platform": "linux/amd64",

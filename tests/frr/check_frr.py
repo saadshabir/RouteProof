@@ -4,6 +4,7 @@ import copy
 import ipaddress
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -492,6 +493,24 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(compare_runs(first, first)['status'], 'incomplete')
         for invalid in (None, [], {'status': 'pass'}):
             self.assertEqual(compare_runs(first, invalid)['status'], 'incomplete')
+        with_harness = copy.deepcopy(second)
+        for cell in with_harness['cells']:
+            manifest = cell['manifest']
+            manifest['schema_version'] = 2
+            manifest['harness'] = {key: manifest[key] for key in
+                                   ('source_root', 'source_hashes', 'git_revision', 'git_status')}
+        self.assertEqual(compare_runs(first, with_harness)['status'], 'pass')
+        missing_harness = copy.deepcopy(with_harness)
+        for cell in missing_harness['cells']:
+            del cell['manifest']['harness']
+        self.assertEqual(compare_runs(first, missing_harness)['status'], 'incomplete')
+        for cell in with_harness['cells']:
+            cell['manifest']['harness']['git_status'] = ' M tools/frr/run_lab.py'
+        self.assertEqual(compare_runs(first, with_harness)['status'], 'incomplete')
+        external_legacy = copy.deepcopy(second)
+        for cell in external_legacy['cells']:
+            cell['manifest']['binary_path'] = '/external/routeproof'
+        self.assertEqual(compare_runs(first, external_legacy)['status'], 'incomplete')
         for kind in ('dirty', 'nonlive', 'missing', 'image', 'source', 'environment', 'coverage', 'duplicate'):
             changed = copy.deepcopy(second)
             cell = changed['cells'][0]
@@ -572,6 +591,66 @@ class HarnessTests(unittest.TestCase):
             self.assertEqual(cell['manifest']['mode'], 'generate_only')
             self.assertEqual(cell['manifest']['source_root'], str(ROOT))
         self.assertEqual(compare_runs(matrix, matrix)['status'], 'incomplete')
+
+    def test_external_binary_and_harness_provenance(self):
+        binary = self.directory / 'routeproof'
+        shutil.copy2(BINARY, binary)
+        external = self.directory / 'external-source'
+        external.mkdir()
+        (external / 'CMakeLists.txt').write_text('project(RouteProof)')
+        (external / 'CMakePresets.json').write_text('{}')
+        for source in (None, external):
+            out = self.directory / ('standalone' if source is None else 'external-build')
+            if source:
+                (binary.parent / 'CMakeCache.txt').write_text(
+                    f'CMAKE_HOME_DIRECTORY:INTERNAL={source.resolve()}\nCMAKE_PROJECT_NAME:STATIC=RouteProof\n')
+            result = subprocess.run([sys.executable, str(ROOT / 'tools/frr/run_lab.py'), '--generate-only',
+                                     '--scenario', str(ROOT / 'labs/profiles/pair.json'),
+                                     '--routeproof', str(binary), '--out', str(out)], capture_output=True)
+            self.assertEqual(result.returncode, 3, result.stderr)
+            manifest = json.loads((out / 'manifest.json').read_text())
+            self.assertEqual(manifest['schema_version'], 2)
+            self.assertEqual(manifest['harness']['source_root'], str(ROOT))
+            self.assertIn('tools/frr/run_lab.py', manifest['harness']['source_hashes'])
+            self.assertEqual(manifest['source_root'], str(source.resolve()) if source else None)
+            self.assertIsNone(manifest['git_revision'])
+            self.assertIsNone(manifest['git_status'])
+            if source:
+                self.assertEqual(set(manifest['source_hashes']), {'CMakeLists.txt', 'CMakePresets.json'})
+            else:
+                self.assertIsNone(manifest['source_hashes'])
+
+    def test_git_provenance_for_sources_inside_another_repository(self):
+        parent = self.directory / 'parent'
+        source = parent / 'vendor/RouteProof'
+        source.mkdir(parents=True)
+        (source / 'CMakeLists.txt').write_text('project(RouteProof)')
+        (source / 'CMakePresets.json').write_text('{}')
+        (parent / '.gitignore').write_text('/vendor/\n')
+        git = ['git', '-C', str(parent), '-c', 'user.name=RouteProof', '-c', 'user.email=test@localhost',
+               '-c', 'commit.gpgsign=false']
+        subprocess.run([*git, 'init', '-q'], check=True)
+        subprocess.run([*git, 'add', '.gitignore'], check=True)
+        subprocess.run([*git, 'commit', '-qm', 'Parent repository'], check=True)
+        commands = run_lab.Commands(self.directory / 'git-commands')
+        ignored = run_lab.checkout_provenance(source, commands)
+        self.assertEqual(set(ignored['source_hashes']), {'CMakeLists.txt', 'CMakePresets.json'})
+        self.assertIsNone(ignored['git_revision'])
+        self.assertIsNone(ignored['git_status'])
+
+        (parent / '.gitignore').write_text('ignored.cpp\n')
+        subprocess.run([*git, 'add', '.'], check=True)
+        subprocess.run([*git, 'commit', '-qm', 'Track RouteProof sources'], check=True)
+        head = subprocess.check_output([*git, 'rev-parse', 'HEAD'], text=True).strip()
+        tracked = run_lab.checkout_provenance(source, commands)
+        self.assertEqual((tracked['git_revision'], tracked['git_status']), (head, ''))
+        (source / 'src').mkdir()
+        (source / 'src/new.cpp').touch()
+        dirty = run_lab.checkout_provenance(source, commands)
+        self.assertEqual(dirty['git_revision'], head)
+        self.assertIn('??', dirty['git_status'])
+        (source / 'src/ignored.cpp').touch()
+        self.assertIsNone(run_lab.checkout_provenance(source, commands)['git_revision'])
 
     def test_initial_unavailability_and_administrative_restoration(self):
         source = ROOT / 'examples/replay/initial-down-restoration.json'

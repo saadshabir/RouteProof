@@ -13,6 +13,7 @@
 #include <memory>
 #include <set>
 #include <sstream>
+#include <string_view>
 
 namespace routeproof::output {
 namespace {
@@ -504,10 +505,14 @@ Json detail::read_result(const std::filesystem::path& file) {
             }
         }
         int assertion_status = 0;
+        std::map<std::string, std::set<std::string_view>> assertion_ids;
         for (const auto& record : result.at("assertions")) {
             const auto snapshot = snapshots.find(record.at("snapshot_id").get<std::string>());
             if (snapshot == snapshots.end() || snapshot->second->at("sha256") != record.at("snapshot_sha256")) {
                 throw input::InputError("assertion snapshot reference mismatch");
+            }
+            if (!assertion_ids[snapshot->first].insert(record.at("assertion_id").get_ref<const std::string&>()).second) {
+                throw input::InputError("duplicate assertion in snapshot");
             }
             const auto record_status = status_code(record.at("status").get<std::string>());
             const auto& findings = record.at("findings");
@@ -561,6 +566,14 @@ Json detail::read_result(const std::filesystem::path& file) {
                 if (endpoint && findings.size() != 1) { throw input::InputError("N-1 endpoint outage mismatch"); }
             } else if (record.contains("failure_scope")) { throw input::InputError("unexpected assertion failure scope"); }
             if (!endpoint) { assertion_status = std::max(assertion_status, record_status); }
+        }
+        if (!snapshots.empty()) {
+            const auto& expected = assertion_ids[snapshots.begin()->first];
+            for (const auto& [id, snapshot] : snapshots) {
+                if (assertion_ids[id] != expected) {
+                    throw input::InputError("assertion coverage differs across snapshots");
+                }
+            }
         }
         if (exit_code != 3 && exit_code != assertion_status) {
             throw input::InputError("result status/assertion outcomes mismatch");

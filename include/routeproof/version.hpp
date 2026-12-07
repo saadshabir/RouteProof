@@ -2,10 +2,6 @@
 
 #include <string_view>
 
-#ifndef ROUTEPROOF_VERSION
-#define ROUTEPROOF_VERSION "0.1.0"
-#endif
-
 namespace routeproof {
 
 inline constexpr std::string_view version = ROUTEPROOF_VERSION;

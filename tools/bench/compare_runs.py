@@ -16,6 +16,20 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def measurement_build(host):
+    cache = host['build_cache']
+    configurations = cache.get('CMAKE_CONFIGURATION_TYPES', '')
+    if not isinstance(configurations, str):
+        return False
+    if configurations:
+        binary = host.get('binary_path')
+        release = (isinstance(binary, str) and Path(binary).parent.name == 'Release'
+                   and 'Release' in configurations.split(';'))
+    else:
+        release = cache.get('CMAKE_BUILD_TYPE') == 'Release'
+    return release and 'sanitize' not in json.dumps(cache)
+
+
 def validate_run(root, cell_id):
     manifest = read(root / 'manifest.json')
     summary = read(root / 'summary.json')
@@ -29,7 +43,7 @@ def validate_run(root, cell_id):
         raise ValueError('workload configuration/dimensions mismatch')
     if manifest['host']['source_inputs'] is None:
         raise ValueError('binary source provenance is unavailable')
-    if manifest['host']['build_cache'].get('CMAKE_BUILD_TYPE') != 'Release' or 'sanitize' in json.dumps(manifest['host']['build_cache']):
+    if not measurement_build(manifest['host']):
         raise ValueError('measurement build is not unsanitized Release')
     if profile['repetitions'] < 5 or profile['warmups'] < 1:
         raise ValueError('insufficient sample policy')
@@ -93,6 +107,12 @@ def validate_run(root, cell_id):
             raw = read(path / 'process.json')
             if raw != record['process'] or raw['status'] != 'complete' or raw['exit_code'] not in (0, 1):
                 raise ValueError('raw process record mismatch/incomplete')
+            argv = raw.get('argv')
+            command = 'bench-sample' if mode == 'instrumented' else 'simulate'
+            if not isinstance(argv, list) or argv[:2] != [manifest['host']['binary_path'], command]:
+                raise ValueError('sample command differs from declared binary or mode')
+            if read(path / 'command.json') != argv:
+                raise ValueError('archived sample command differs from process record')
             if (raw['elapsed_ns'] > profile['budgets']['timeout_seconds'] * 1e9 or
                     raw['peak_rss_bytes'] > profile['budgets']['memory_mib'] * 1024**2):
                 raise ValueError('completed process exceeds its declared budget')

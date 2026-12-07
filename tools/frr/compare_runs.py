@@ -17,30 +17,47 @@ def digest(value):
     return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value) is not None
 
 
+def validate_checkout(checkout, clean):
+    require(isinstance(checkout, dict), 'cell is missing its checkout provenance')
+    require(isinstance(checkout.get('git_revision'), str)
+            and re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', checkout['git_revision']) is not None,
+            'cell is missing its source revision')
+    require(isinstance(checkout.get('git_status'), str), 'cell is missing checkout cleanliness')
+    require(not clean or checkout['git_status'] == '', 'reproduction run must use a clean checkout')
+    require(isinstance(checkout.get('source_root'), str) and Path(checkout['source_root']).is_absolute(),
+            'cell is missing its absolute source_root')
+    validate_hashes(checkout.get('source_hashes'), 'source_hashes')
+
+
+def validate_hashes(hashes, name):
+    require(isinstance(hashes, dict) and bool(hashes)
+            and all(isinstance(path, str) and digest(value) for path, value in hashes.items()),
+            f'cell is missing its {name}')
+
+
 def live_manifest(cell, clean):
     manifest = cell.get('manifest')
     require(isinstance(manifest, dict), 'cell is missing its live provenance manifest; regenerate the matrix')
-    require(manifest.get('schema_version') == 1 and manifest.get('mode') == 'live'
+    version = manifest.get('schema_version')
+    require(type(version) is int and version in (1, 2) and manifest.get('mode') == 'live'
             and manifest.get('platform') == 'linux/amd64' and manifest.get('frr_version') == FRR_VERSION
             and manifest.get('image_pin_status') == 'provided_digest', 'cell does not have supported live provenance')
     check_image(manifest['image'])
     require(re.fullmatch(r'rp-[a-z0-9-]{1,40}', manifest.get('lab_name', '')) is not None,
             'cell is missing its run-owned lab identity')
-    require(isinstance(manifest.get('git_revision'), str)
-            and re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', manifest['git_revision']) is not None,
-            'cell is missing its source revision')
-    require(isinstance(manifest.get('git_status'), str), 'cell is missing checkout cleanliness')
-    require(not clean or manifest['git_status'] == '', 'reproduction run must use a clean checkout')
-    for key in ('source_root', 'binary_path'):
-        require(isinstance(manifest.get(key), str) and Path(manifest[key]).is_absolute(),
-                f'cell is missing its absolute {key}')
+    validate_checkout(manifest, clean)
+    if version == 2 or 'harness' in manifest:
+        validate_checkout(manifest.get('harness'), clean)
+    require(isinstance(manifest.get('binary_path'), str) and Path(manifest['binary_path']).is_absolute(),
+            'cell is missing its absolute binary_path')
+    if 'harness' not in manifest:
+        # Legacy manifests only identified the harness checkout. They cannot
+        # establish the provenance of an executable built outside that tree.
+        require(Path(manifest['binary_path']).is_relative_to(manifest['source_root']),
+                'legacy manifest lacks source provenance for the external binary')
     for key in ('scenario_sha256', 'result_sha256', 'binary_sha256'):
         require(digest(manifest.get(key)), f'cell is missing its {key}')
-    for key in ('source_hashes', 'generated_hashes'):
-        hashes = manifest.get(key)
-        require(isinstance(hashes, dict) and bool(hashes)
-                and all(isinstance(path, str) and digest(value) for path, value in hashes.items()),
-                f'cell is missing its {key}')
+    validate_hashes(manifest.get('generated_hashes'), 'generated_hashes')
     environment = cell['report'].get('environment')
     require(isinstance(environment, dict) and environment.get('system') == 'Linux'
             and environment.get('architecture') in ('amd64', 'x86_64')
@@ -76,6 +93,7 @@ def semantic_report(report, clean=False):
         labs.add(manifest['lab_name'])
         current_source = {key: manifest[key] for key in
                           ('source_hashes', 'git_revision', 'git_status', 'source_root', 'binary_path', 'binary_sha256', 'image')}
+        current_source['harness'] = manifest.get('harness')
         require(source is None or source == current_source, 'source, binary, checkout, or image changed during the matrix')
         source = current_source
         require(isinstance(value.get('snapshots'), list)
@@ -117,6 +135,9 @@ def compare_runs(first, second):
             rerun = second_manifests[identity]
             require(manifest['image'] == rerun['image'] and manifest['source_hashes'] == rerun['source_hashes'],
                     'rerun must reproduce the same source inputs and image digest')
+            # Older manifests recorded the harness hashes at the top level.
+            require(manifest.get('harness', manifest)['source_hashes'] == rerun.get('harness', rerun)['source_hashes'],
+                    'rerun must reproduce the same harness source inputs')
         same_inputs = all(first_manifests[key]['scenario_sha256'] == second_manifests[key]['scenario_sha256']
                           and first_manifests[key]['result_sha256'] == second_manifests[key]['result_sha256']
                           for key in first_manifests)

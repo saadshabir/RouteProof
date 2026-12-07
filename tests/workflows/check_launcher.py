@@ -120,10 +120,11 @@ class LauncherTests(unittest.TestCase):
         (self.root / 'CMakeUserPresets.json').write_text('{"include":["external.json"]}')
         self.assertEqual(len(self.build_once()), 2)
         self.assertEqual(len(self.build_once()), 2)
+        previous = launcher.STAMP.read_bytes()
         (self.root / 'CMakeUserPresets.json').unlink()
         with mock.patch.object(launcher.subprocess, 'run', side_effect=subprocess.CalledProcessError(1, 'cmake')):
             self.assertEqual(launcher.main(['--version']), 3)
-        self.assertFalse(launcher.STAMP.exists())
+        self.assertEqual(launcher.STAMP.read_bytes(), previous)
 
     def test_forward_arguments_and_exit_code(self):
         with mock.patch.object(launcher.os, 'execv', side_effect=SystemExit(1)) as dispatch:
@@ -192,6 +193,8 @@ class LauncherCMakeTests(unittest.TestCase):
                     self.assertEqual(subprocess.run([str(build / 'routeproof')]).returncode, exit_code)
 
                 check_cache('', '', 7)
+                (root / 'included.json').write_text('{"version":6}')
+                (root / 'CMakeUserPresets.json').write_text('{"version":6,"include":["included.json"]}')
                 os.environ['CXXFLAGS'] = '-DFLAG_SELECTION=10'
                 launcher.build_release()
                 check_cache('-DFLAG_SELECTION=10', '', 17)

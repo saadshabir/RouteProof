@@ -16,13 +16,17 @@ def positive(value):
 def memory_evidence(manifest, summary):
     if not manifest['host']['os_kernel'].startswith('Linux-'):
         raise ValueError('authoritative RSS requires recorded Linux host provenance')
-    cell = next(cell for cell in summary['cells'] if cell['id'] == 'sparse-small-16')
+    profile = json.loads((ROOT / 'benchmarks/profiles/sparse-small.json').read_text())
+    expected, = profile['cells']
+    cell = next(cell for cell in summary['cells'] if cell['id'] == expected['id'])
+    if cell['config'] != expected or cell['dimensions']['routers'] != expected['routers']:
+        raise ValueError('Linux memory workload differs from the frozen profile')
     if cell['status'] != 'complete':
         raise ValueError('Linux memory workload must be complete')
     rows, peaks = [], []
     for mode in ('cli', 'instrumented'):
         samples = [sample for sample in cell['samples'] if sample['mode'] == mode]
-        if sorted(sample['repetition'] for sample in samples) != list(range(5)):
+        if sorted(sample['repetition'] for sample in samples) != list(range(profile['repetitions'])):
             raise ValueError('Linux memory requires five distinct repetitions per mode')
         for sample in samples:
             peak = sample['process']['peak_rss_bytes']

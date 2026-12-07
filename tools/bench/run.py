@@ -14,9 +14,12 @@ import sys
 import threading
 import time
 from pathlib import Path
+from compare_runs import measurement_build
 from generate import ALGORITHM, VERSION, estimates, generate, integer, read_json
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / 'tools'))
+from build_provenance import build_cache, git_tracks_sources, source_checkout
 
 
 def sha(data):
@@ -48,27 +51,22 @@ def checkout_provenance(root):
     if root is None:
         return {'source_root': None, 'source_revision': 'unavailable: no CMake source checkout',
                 'git_status': 'unavailable: no CMake source checkout', 'source_inputs': None}
-    return {'source_root': str(root),
-            'source_revision': capture(['git', '-C', str(root), 'rev-parse', 'HEAD']),
-            'git_status': capture(['git', '-C', str(root), 'status', '--porcelain']),
-            'source_inputs': source_manifest(root)}
+    inputs = source_manifest(root)
+    revision = status = 'unavailable: source inputs are outside Git tracking'
+    if git_tracks_sources(root, inputs['files'], capture):
+        git = ['git', '-C', str(root)]
+        revision = capture([*git, 'rev-parse', '--verify', 'HEAD'])
+        status = capture([*git, 'status', '--porcelain', '--untracked-files=normal'])
+    return {'source_root': str(root), 'source_revision': revision, 'git_status': status, 'source_inputs': inputs}
 
 
 def provenance(binary):
-    cache = binary.parent / 'CMakeCache.txt'
-    entries = {}
-    if cache.exists():
-        for line in cache.read_text().splitlines():
-            if not line.startswith(('#', '//')) and '=' in line and ':' in line.split('=', 1)[0]:
-                key, value = line.split('=', 1)
-                entries[key.split(':', 1)[0]] = value
-    source = entries.get('CMAKE_HOME_DIRECTORY')
-    checkout = checkout_provenance(Path(source).resolve() if source else None)
+    entries = build_cache(binary)
+    checkout = checkout_provenance(source_checkout(entries))
     dependencies = {}
+    deps = Path(entries.get('FETCHCONTENT_BASE_DIR', binary.parent / '_deps'))
     for name in ('yaml-cpp', 'nlohmann_json', 'picosha2'):
-        dep = binary.parent / '_deps' / (name + '-src')
-        if not dep.exists():
-            dep = Path(entries.get('FETCHCONTENT_SOURCE_DIR_' + name.upper(), '/nonexistent'))
+        dep = entries.get('FETCHCONTENT_SOURCE_DIR_' + name.upper()) or deps / (name + '-src')
         dependencies[name] = capture(['git', '-C', str(dep), 'rev-parse', 'HEAD'])
     cpu, ram, power = 'unavailable', 'unavailable', 'unavailable'
     if sys.platform == 'darwin':
@@ -93,7 +91,7 @@ def provenance(binary):
             'compiler': capture([entries.get('CMAKE_CXX_COMPILER', 'c++'), '--version']),
             'cmake': capture(['cmake', '--version']), 'ninja': capture(['ninja', '--version']),
             'python': sys.version, 'build_cache': {k: v for k, v in entries.items()
-                if k.startswith('CMAKE_CXX_') or k in ('CMAKE_BUILD_TYPE', 'CMAKE_GENERATOR')},
+                if k.startswith('CMAKE_CXX_') or k in ('CMAKE_BUILD_TYPE', 'CMAKE_CONFIGURATION_TYPES', 'CMAKE_GENERATOR')},
             'dependencies': dependencies, 'os_kernel': platform.platform(), 'machine': platform.machine(),
             'cpu': cpu, 'ram': ram, 'power_settings': power, 'clock_policy': 'monotonic perf_counter_ns / C++ steady_clock; frequency and boost uncontrolled'}
 
@@ -268,8 +266,7 @@ def execute(profile, binary, out, allow_debug=False):
                 'cli_boundary': 'fresh process launch through blocking wait4 return; parse, validation, simulation, JSON and file writes; thread scheduling overhead included',
                 'instrumentation': 'clock reads per assertion and snapshot; RSS after load/checks; serial instrumented/uninstrumented processes; cache warmed, no fsync'}
     write_json(out / 'manifest.json', manifest)
-    if not allow_debug and (manifest['host']['build_cache'].get('CMAKE_BUILD_TYPE') != 'Release' or
-                            'sanitize' in json.dumps(manifest['host']['build_cache'])):
+    if not allow_debug and not measurement_build(manifest['host']):
         raise ValueError('published benchmarks require an unsanitized Release build; --allow-debug is smoke-only')
     if not allow_debug and manifest['host']['source_inputs'] is None:
         raise ValueError('published benchmarks require the binary CMake cache and source checkout')

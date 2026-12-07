@@ -38,11 +38,12 @@ can be called directly with `python3 tools/bench/run.py --binary PATH --profile
 FILE --out DIR`. Profiles are strict JSON; unknown fields, duplicate keys, bools in
 integer fields, unsupported shapes, and unsafe cell names are rejected. Existing
 output directories are refused. `--allow-debug` is reserved for CTest smoke runs.
-The binary's adjacent `CMakeCache.txt` identifies its source checkout; published
-runs require that cache and checkout. Binary source revision, dirty state and
-hashes are recorded separately from the harness checkout, including when
-`--binary` selects an executable built elsewhere. Missing binary source metadata
-is explicitly unavailable in smoke runs.
+Published runs require the binary's CMake cache and source checkout. For a
+multi-config build, the harness reads the cache one level above the executable's
+configuration directory and requires `Release/` for measurements. The manifest
+records the revision, dirty state and hashes for both the binary source and the
+harness, including when `--binary` selects an executable built elsewhere.
+Missing binary source metadata is explicitly unavailable in smoke runs.
 
 Exit 0 means every cell completed its declared sample policy and identical result
 bytes were observed. Exit 3 means the sweep is partial (including budget skips,

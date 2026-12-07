@@ -67,9 +67,17 @@ class WorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Linux host'):
             memory_evidence(manifest, {'cells': []})
         manifest['host']['os_kernel'] = 'Linux-test'
-        summary = {'cells': [{'id': 'sparse-small-16', 'status': 'complete', 'samples': []}]}
+        expected, = json.loads((ROOT / 'benchmarks/profiles/sparse-small.json').read_text())['cells']
+        cell = {'id': expected['id'], 'config': expected.copy(), 'dimensions': {'routers': 16},
+                'status': 'complete', 'samples': []}
+        summary = {'cells': [cell]}
         with self.assertRaisesRegex(ValueError, 'five distinct repetitions'):
             memory_evidence(manifest, summary)
+        for field, value in [('routers', 4), ('seed', expected['seed'] + 1)]:
+            cell['config'] = {**expected, field: value}
+            cell['dimensions']['routers'] = cell['config']['routers']
+            with self.assertRaisesRegex(ValueError, 'frozen profile'):
+                memory_evidence(manifest, summary)
 
     def test_demo_checks_failures_restoration_and_repeat_bytes(self):
         with tempfile.TemporaryDirectory() as name:
