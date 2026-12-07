@@ -11,6 +11,7 @@ on:
       - 'tests/**'
       - 'schemas/**'
       - 'labs/**'
+      - 'examples/diamond-failures.yaml'
       - 'benchmarks/**'
       - 'cmake/**'
       - 'CMakeLists.txt'

@@ -227,6 +227,8 @@ void validate_witness(const model::Topology& topology, const spf::PhysicalState&
         require(finding.cycle_entry && *finding.cycle_entry < finding.path.size() - 1 &&
                 finding.path[*finding.cycle_entry].router == last.router);
     } else {
+        require(finding.kind == "no_route" || finding.kind == "incomplete" ||
+                finding.kind == "next_hop_down");
         require(terminal(topology, state, tables, prefix, last.router) == finding.kind);
         if (finding.kind == "no_route") {
             Finding expected; partition(topology, state, last.router, expected);

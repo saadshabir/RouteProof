@@ -120,6 +120,14 @@ void print_help(std::ostream& output) {
            << "\nSource benchmark tooling: python3 tools/run.py bench --help\n";
 }
 
+int finish_stdout(int exit_code = 0) {
+    if (!std::cout.flush()) {
+        std::cerr << "routeproof: could not write report to stdout\n";
+        return 3;
+    }
+    return exit_code;
+}
+
 void print_version(std::ostream& output) {
     output << "RouteProof " << routeproof::version << "\n"
            << "model: " << routeproof::model_id << "\n"
@@ -132,12 +140,12 @@ void print_version(std::ostream& output) {
 int main(int argc, char* argv[]) {
     if (argc == 2 && std::string_view{argv[1]} == "--version") {
         print_version(std::cout);
-        return 0;
+        return finish_stdout();
     }
 
     if (argc == 2 && std::string_view{argv[1]} == "--help") {
         print_help(std::cout);
-        return 0;
+        return finish_stdout();
     }
 
     if (argc == 1) {
@@ -169,9 +177,8 @@ int main(int argc, char* argv[]) {
             const auto report = compare ? routeproof::output::compare(argv[2], argv[3],
                 from.empty() ? "baseline" : from, to.empty() ? "baseline" : to, scenarios)
                 : routeproof::output::summarize(argv[2]);
-            std::cout << report.json << std::flush;
-            if (!std::cout) { throw std::runtime_error("could not write report to stdout"); }
-            return report.exit_code;
+            std::cout << report.json;
+            return finish_stdout(report.exit_code);
         } catch (const routeproof::input::InputError& error) {
             std::cerr << "routeproof: " << escape_output(error.what()) << '\n'; return 2;
         } catch (const std::exception& error) {
@@ -190,7 +197,7 @@ int main(int argc, char* argv[]) {
             if (!simulate) {
                 const auto explanation = routeproof::output::explain(argv[2], argv[4]);
                 std::cout << explanation.json;
-                return explanation.exit_code;
+                return finish_stdout(explanation.exit_code);
             }
             const auto loaded = routeproof::input::load_scenario(argv[2]);
             const auto loaded_rss = instrument ? routeproof::bench::steady_rss_bytes() : 0;
@@ -225,7 +232,7 @@ int main(int argc, char* argv[]) {
                           << "; ECMP redundancy reductions: " << summary.redundancy_reductions << '\n';
             }
             std::cout << "result: " << escape_output((directory / "result.json").string()) << '\n';
-            return result.exit_code;
+            return finish_stdout(result.exit_code);
         } catch (const routeproof::input::InputError& error) {
             std::cerr << "routeproof: " << escape_output(error.what()) << '\n'; return 2;
         } catch (const std::exception& error) {
@@ -250,7 +257,7 @@ int main(int argc, char* argv[]) {
             if (argc == 4) {
                 std::cerr << "{\"baseline_compute_ns\":" << elapsed << "}\n";
             }
-            return 0;
+            return finish_stdout();
         } catch (const routeproof::input::InputError& error) {
             std::cerr << "routeproof: " << escape_output(error.what()) << '\n';
             return 2;
@@ -271,7 +278,7 @@ int main(int argc, char* argv[]) {
                 routeproof::input::load_scenario(argv[2]);
             if (argc == 4) {
                 std::cout << loaded.normalized_json << '\n';
-                return 0;
+                return finish_stdout();
             }
             std::cout << "valid\n"
                       << "name: " << escape_output(loaded.topology.scenario.name) << '\n'
@@ -283,7 +290,7 @@ int main(int argc, char* argv[]) {
                       << "events: " << loaded.topology.scenario.events.size() << '\n'
                       << "assertions: " << loaded.topology.scenario.assertions.size() << '\n'
                       << "scenario_sha256: " << loaded.scenario_sha256 << '\n';
-            return 0;
+            return finish_stdout();
         } catch (const routeproof::input::InputError& error) {
             std::cerr << "routeproof: " << escape_output(error.what()) << '\n';
             return 2;

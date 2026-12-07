@@ -58,19 +58,7 @@ struct Run {
         }
         for (const auto& record : array(result, "assertions")) {
             auto& assertions = snapshots.at(indices.at(field(record, "snapshot_id"))).assertions;
-            if (!assertions.emplace(field(record, "assertion_id"), &record).second) {
-                throw input::InputError("duplicate assertion in snapshot");
-            }
-        }
-        if (!snapshots.empty()) {
-            const auto& baseline = snapshots.front().assertions;
-            for (const auto& snapshot : snapshots) {
-                if (snapshot.assertions.size() != baseline.size() ||
-                    !std::equal(baseline.begin(), baseline.end(), snapshot.assertions.begin(),
-                        [](const auto& left, const auto& right) { return left.first == right.first; })) {
-                    throw input::InputError("assertion coverage differs across snapshots");
-                }
-            }
+            assertions.emplace(field(record, "assertion_id"), &record);
         }
     }
 

@@ -54,6 +54,8 @@ def check(prefix, working, version):
     sample = working / 'sample'
     run('bench-sample', scenario, '--out', sample, expected=1)
     assert (sample / 'result.json').read_bytes() == (out / 'result.json').read_bytes()
+    for manifest in (out / 'run.json', sample / 'sample.json'):
+        assert 'RouteProof ' + json.loads(manifest.read_text())['version'] == reported.splitlines()[0]
     assert 'bench is source tooling' in run('bench', expected=2).stderr
     print('PASS: relocated installation runs all native commands without PATH tools')
 

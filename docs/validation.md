@@ -223,7 +223,14 @@ configs/daemon settings/topology/mapping, a manifest, every raw command output,
 all poll JSON/errors, per-snapshot comparisons, and `report.json`. The manifest
 records normalized scenario/result hashes, binary and source hashes, generated
 file hashes, source revision/dirty state, image reference, FRR version, architecture,
-and wait policy. Live reports additionally save image inspection and Docker,
+and wait policy. In manifest version 2, the top-level source fields describe the
+checkout identified by the RouteProof build's CMake cache. The cache can be beside
+the executable or one level above a declared configuration directory such as
+`Release/`. A standalone binary retains its digest, with unavailable source fields
+recorded as `null`. Source trees outside Git retain their file hashes. The required
+`harness` object identifies the checkout that generated the lab and collected
+observations. Version 1 manifests recorded the harness checkout at the top level.
+Live reports additionally save image inspection and Docker,
 Containerlab, kernel, and host metadata. `matrix-report.json` retains every cell
 and its provenance manifest, including stderr, infrastructure errors, missing
 coverage, and mismatch lists.

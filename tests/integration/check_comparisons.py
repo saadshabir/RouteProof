@@ -35,7 +35,7 @@ def rehash(document):
             finding["result_sha256"] = digest
 
 
-def check_write_failure(binary, result, directory):
+def check_write_failure(binary, diamond, result, directory):
     def limit_output():
         signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
         resource.setrlimit(resource.RLIMIT_FSIZE, (1024, 1024))
@@ -49,12 +49,20 @@ def check_write_failure(binary, result, directory):
         assert process.returncode == 3, (args, process.returncode, process.stderr)
         assert "could not write report to stdout" in process.stderr
 
+    # A read-only descriptor also rejects short reports that fit in a buffer.
+    with result.open("rb") as stream:
+        for args in [("--version",), ("--help",), ("validate", diamond), ("validate", diamond, "--normalized"),
+                     ("routes", diamond), ("explain", result, "--assertion", "a-to-d"),
+                     *((cmd, diamond, "--out", directory / cmd) for cmd in ("simulate", "n-1", "bench-sample"))]:
+            process = subprocess.run([binary, *args], stdout=stream, stderr=subprocess.PIPE, text=True, timeout=20)
+            assert process.returncode == 3 and "could not write report to stdout" in process.stderr, args
+
 
 def run(binary, diamond, directory):
     replay = directory / "replay"
     cli(binary, "simulate", diamond, "--out", replay, code=1)
     result = replay / "result.json"
-    check_write_failure(binary, result, directory)
+    check_write_failure(binary, diamond, result, directory)
 
     def compare(old, new):
         return json.loads(cli(binary, "compare", result, result, "--from", old, "--to", new))
@@ -156,6 +164,17 @@ def run(binary, diamond, directory):
     assert not cli(binary, "compare", result, result, "--to", "unknown", code=2)
 
     document = json.loads(result.read_text())
+    for duplicate in (False, True):
+        malformed = json.loads(result.read_text())
+        if duplicate:
+            malformed["assertions"].append(malformed["assertions"][0].copy())
+        else:
+            malformed["assertions"] = [record for record in malformed["assertions"] if record["status"] == "pass"]
+            malformed["status"] = "pass"
+        rehash(malformed)
+        path = write_json(directory / "bad-coverage.json", malformed)
+        for args in [("explain", path, "--assertion", "a-to-d"), ("summary", path), ("compare", path, result)]:
+            assert not cli(binary, *args, code=2)
     for completed in (0, 3):
         partial = {**document, "status": "incomplete", "incomplete_reason": "test budget reached",
                    "completed_snapshots": completed, "requested_snapshots": len(document["snapshots"]),

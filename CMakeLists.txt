@@ -80,16 +80,14 @@ target_link_libraries(routeproof_core PRIVATE
     nlohmann_json::nlohmann_json
     picosha2
 )
-target_compile_definitions(routeproof_core PRIVATE
-    ROUTEPROOF_BUILD_TYPE="$<CONFIG>"
+target_compile_definitions(routeproof_core
+    PUBLIC ROUTEPROOF_VERSION="${PROJECT_VERSION}"
+    PRIVATE ROUTEPROOF_BUILD_TYPE="$<CONFIG>"
 )
 
 add_executable(routeproof app/main.cpp)
 set_target_properties(routeproof PROPERTIES CXX_EXTENSIONS OFF)
 target_link_libraries(routeproof PRIVATE routeproof_core)
-target_compile_definitions(routeproof PRIVATE
-    ROUTEPROOF_VERSION="${PROJECT_VERSION}"
-)
 
 if(BUILD_TESTING)
     include(CTest)

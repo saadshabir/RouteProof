@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools/bench'))
 from generate import MAX_JSON_NESTING, MAX_PROFILE_BYTES, Random, generate, read_json
 from run import execute, provenance, run_child, source_manifest, validate_profile
-from compare_runs import compare, validate_run
+from compare_runs import compare, measurement_build, validate_run
 
 BINARY = str(Path(sys.argv.pop(1)).resolve())
 HARNESS = [sys.executable, str(ROOT / 'tools/bench/run.py'), '--binary', BINARY]
@@ -248,8 +248,11 @@ class BenchTests(unittest.TestCase):
             build.mkdir()
             binary = build / 'routeproof'
             binary.write_bytes(b'synthetic binary')
-            (build / 'CMakeCache.txt').write_text(f'CMAKE_HOME_DIRECTORY:INTERNAL={source}\n')
+            (build / 'CMakeCache.txt').write_text(f'CMAKE_HOME_DIRECTORY:INTERNAL={source}\n'
+                                                  'CMAKE_PROJECT_NAME:STATIC=RouteProof\n')
             def capture(args):
+                if 'ls-files' in args:
+                    return '\0'.join(source_manifest(Path(args[2]))['files'])
                 return str(args[2]) if args[0] == 'git' else 'available'
             with mock.patch('run.capture', side_effect=capture):
                 host = provenance(binary)
@@ -260,11 +263,37 @@ class BenchTests(unittest.TestCase):
             self.assertEqual(host['harness']['source_root'], str(ROOT))
             self.assertEqual(host['harness']['source_inputs'], source_manifest(ROOT))
             self.assertNotEqual(host['source_inputs'], host['harness']['source_inputs'])
+            renamed = build / 'standalone'
+            shutil.copy2(binary, renamed)
+            with mock.patch('run.capture', side_effect=capture):
+                self.assertIsNone(provenance(renamed)['source_root'])
             (build / 'CMakeCache.txt').unlink()
             with mock.patch('run.capture', side_effect=capture):
                 host = provenance(binary)
             self.assertIsNone(host['source_root'])
             self.assertIsNone(host['source_inputs'])
+
+    def test_multi_config_provenance_uses_only_declared_configuration_directories(self):
+        with tempfile.TemporaryDirectory() as name:
+            build = Path(name)
+            deps = build / '_deps'
+            (build / 'CMakeCache.txt').write_text(
+                f'CMAKE_HOME_DIRECTORY:INTERNAL={ROOT}\nCMAKE_PROJECT_NAME:STATIC=RouteProof\n'
+                f'FETCHCONTENT_BASE_DIR:PATH={deps}\nCMAKE_CONFIGURATION_TYPES:STRING=Debug;Release\n'
+                'CMAKE_BUILD_TYPE:STRING=Release\n')  # ignored by a multi-config generator
+            def capture(argv):
+                return argv[2] if argv[0] == 'git' else 'available'
+
+            for config in ('Release', 'Debug', 'bin'):
+                binary = build / config / 'routeproof'
+                binary.parent.mkdir()
+                binary.touch()
+                with self.subTest(config=config), mock.patch('run.capture', side_effect=capture):
+                    host = provenance(binary)
+                    self.assertEqual(host['source_root'], str(ROOT) if config != 'bin' else None)
+                    self.assertEqual(measurement_build(host), config == 'Release')
+                    if config != 'bin':
+                        self.assertEqual(host['dependencies']['yaml-cpp'], str(deps / 'yaml-cpp-src'))
 
     def test_interruption_between_cells_cannot_publish_a_complete_sweep(self):
         profile = copy.deepcopy(PROFILE)
@@ -353,6 +382,7 @@ class BenchTests(unittest.TestCase):
             manifest_path = out / 'manifest.json'
             manifest = json.loads(manifest_path.read_text())
             manifest['host']['build_cache']['CMAKE_BUILD_TYPE'] = 'Release'
+            manifest['host']['build_cache'].pop('CMAKE_CONFIGURATION_TYPES', None)
             manifest['host']['build_cache'].pop('CMAKE_CXX_FLAGS', None)
             manifest_path.write_text(json.dumps(manifest))
             validate_run(out, cell['id'])
@@ -405,13 +435,19 @@ class BenchTests(unittest.TestCase):
                     metrics_path.write_bytes(baseline_metrics)
                     summary_path.write_bytes(baseline_summary)
             reproduction = Path(name) / 'reproduction'
-            shutil.copytree(out, reproduction)
+            second_binary = Path(name) / 'second-binary'
+            shutil.copy2(BINARY, second_binary)
             reproduced_manifest = copy.deepcopy(manifest)
-            reproduced_manifest['host']['binary_path'] += '-distinct'
+            reproduced_manifest['host']['binary_path'] = str(second_binary)
             reproduced_manifest['host']['git_status'] = ''
             reproduced_manifest['host']['harness']['git_status'] = ''
+            manifest_path.write_text(json.dumps(reproduced_manifest))
+            with self.assertRaisesRegex(ValueError, 'declared binary'):
+                validate_run(out, cell['id'])
+            manifest_path.write_text(json.dumps(manifest))
+            with mock.patch('run.provenance', return_value=reproduced_manifest['host']):
+                self.assertEqual(execute(profile, second_binary, reproduction, allow_debug=True), 3)
             reproduction_manifest_path = reproduction / 'manifest.json'
-            reproduction_manifest_path.write_text(json.dumps(reproduced_manifest))
             self.assertEqual(compare(out, reproduction, cell['id'])['status'], 'pass')
             for key in ('git_status', 'source_inputs'):
                 with self.subTest(harness=key):

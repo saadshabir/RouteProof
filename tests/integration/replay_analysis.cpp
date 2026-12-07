@@ -25,6 +25,13 @@ int main(int argc, char** argv) {
         const auto prefix = loaded.topology.scenario.assertions.at(0).destination_prefix;
         auto state = spf::initial_state(topology);
         const auto baseline = forwarding::compute(topology, state);
+        for (const auto& [router, kind] : {std::pair{a, ""}, std::pair{d, "deliver"}}) {
+            analysis::Finding finding;
+            finding.kind = finding.terminal_reason = kind;
+            finding.path.push_back({router, std::nullopt});
+            rejects([&]{ analysis::validate_witness(topology, state, baseline, prefix, router, finding); },
+                    "accepted a healthy forwarding state as a failure witness");
+        }
         auto expect = [&](const forwarding::Tables& tables, const char* kind) {
             analysis::DestinationAnalysis graph(topology, state, tables, prefix);
             auto finding = graph.check(a);

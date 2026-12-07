@@ -42,6 +42,11 @@ def cache_entries():
             if not line.startswith(('#', '//')) and ':' in line.split('=', 1)[0] and '=' in line}
 
 
+def environment_selectors():
+    return {key: hashlib.sha256(os.environ[key].encode()).hexdigest() if key in os.environ else None
+            for key in INITIAL_ENVIRONMENT}
+
+
 def configuration(cache):
     # Ninja still regenerates for CMake dependencies and always builds sources.
     # Unknown preset includes use the normal configure path instead of trying to
@@ -74,10 +79,8 @@ def configuration(cache):
     environment = {key: value for key, value in os.environ.items()
                    if key not in ('PWD', 'OLDPWD', 'SHLVL', '_')}
     hashed_environment = hashlib.sha256(json.dumps(environment, sort_keys=True).encode()).hexdigest()
-    selectors = {key: hashlib.sha256(environment[key].encode()).hexdigest() if key in environment else None
-                 for key in INITIAL_ENVIRONMENT}
     return {'version': 1, 'files': files, 'executables': executables,
-            'environment_sha256': hashed_environment, 'selectors': selectors}
+            'environment_sha256': hashed_environment, 'selectors': environment_selectors()}
 
 
 def build_release(all_targets=False):
@@ -95,8 +98,7 @@ def build_release(all_targets=False):
         configure = ['cmake', '--preset', 'host-release']
         if all_targets:
             configure.append('-DBUILD_TESTING=ON')
-        selectors = {key: hashlib.sha256(os.environ[key].encode()).hexdigest() if key in os.environ else None
-                     for key in INITIAL_ENVIRONMENT}
+        selectors = environment_selectors()
         previous_selectors = previous.get('selectors', {}) if isinstance(previous, dict) else {}
         changed_selectors = {key for key, value in selectors.items() if value != previous_selectors.get(key)}
         if mismatch or changed_selectors.intersection(('CC', 'CXX', 'CMAKE_TOOLCHAIN_FILE')):
@@ -113,6 +115,9 @@ def build_release(all_targets=False):
                 for entry in FLAG_CACHE_ENTRIES[key]:
                     configure.extend(('-U', entry))
         subprocess.run(configure, cwd=ROOT, stdout=sys.stderr, check=True)
+        # CMake has initialized the cache, even if the build later fails or
+        # included presets require another configure on the next invocation.
+        STAMP.write_text(json.dumps({'selectors': selectors}, sort_keys=True) + '\n')
     build = ['cmake', '--build', '--preset', 'host-release', '--parallel', '4']
     if not all_targets:
         build += ['--target', 'routeproof']
