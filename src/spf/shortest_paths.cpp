@@ -23,33 +23,28 @@ PhysicalState initial_state(const model::Topology& topology) {
     return state;
 }
 
-void compute(const model::Topology& topology, const PhysicalState& state,
-             const model::RouterIndex source, Workspace& scratch,
-             const std::size_t max_scratch_next_hops) {
+namespace {
+bool usable(const PhysicalState& state, const model::DirectedArc& arc) {
+    return state.administratively_up_links[arc.link] && state.available_routers[arc.neighbor];
+}
+
+template<bool reverse>
+void compute_distances(const model::Topology& topology, const PhysicalState& state,
+                       const model::RouterIndex start, Workspace& scratch) {
     const auto count = topology.scenario.routers.size();
     if (state.available_routers.size() != count ||
         state.administratively_up_links.size() != topology.scenario.links.size() ||
-        source >= count) {
+        start >= count) {
         throw std::invalid_argument("SPF state dimensions/source do not match topology");
     }
     scratch.distances.assign(count, infinity);
-    scratch.first_hops.resize(count);
-    for (auto& hops : scratch.first_hops) {
-        hops.clear();
-    }
     scratch.order.clear();
     scratch.queue.clear();
-    if (!state.available_routers[source]) {
-        return;
-    }
-    const auto usable = [&](const model::DirectedArc& arc) {
-        return state.administratively_up_links[arc.link] &&
-               state.available_routers[arc.neighbor];
-    };
+    if (!state.available_routers[start]) { return; }
     // Keep heap storage with the other per-source scratch buffers.
     auto& queue = scratch.queue;
-    scratch.distances[source] = 0;
-    queue.emplace_back(0, source);
+    scratch.distances[start] = 0;
+    queue.emplace_back(0, start);
     while (!queue.empty()) {
         std::pop_heap(queue.begin(), queue.end(), std::greater<>{});
         const auto [distance, router] = queue.back();
@@ -59,10 +54,15 @@ void compute(const model::Topology& topology, const PhysicalState& state,
         }
         scratch.order.push_back(router);
         for (const auto& arc : topology.adjacency[router]) {
-            if (!usable(arc)) {
+            if (!usable(state, arc)) {
                 continue;
             }
-            const auto candidate = checked_add(distance, arc.cost);
+            auto cost = arc.cost;
+            if constexpr (reverse) {
+                const auto& link = topology.scenario.links[arc.link];
+                cost = link.a == router ? link.cost_ba : link.cost_ab;
+            }
+            const auto candidate = checked_add(distance, cost);
             if (candidate < scratch.distances[arc.neighbor]) {
                 scratch.distances[arc.neighbor] = candidate;
                 queue.emplace_back(candidate, arc.neighbor);
@@ -70,6 +70,20 @@ void compute(const model::Topology& topology, const PhysicalState& state,
             }
         }
     }
+}
+}
+
+void compute_to_origin(const model::Topology& topology, const PhysicalState& state,
+                       const model::RouterIndex origin, Workspace& scratch) {
+    compute_distances<true>(topology, state, origin, scratch);
+}
+
+void compute(const model::Topology& topology, const PhysicalState& state,
+             const model::RouterIndex source, Workspace& scratch,
+             const std::size_t max_scratch_next_hops) {
+    compute_distances<false>(topology, state, source, scratch);
+    scratch.first_hops.resize(scratch.distances.size());
+    for (auto& hops : scratch.first_hops) { hops.clear(); }
     // Dijkstra's settled order is increasing distance. Positive costs ensure
     // every predecessor is complete before its DAG successors are visited.
     const auto less = [&](const NextHop& left, const NextHop& right) {
@@ -81,7 +95,7 @@ void compute(const model::Topology& topology, const PhysicalState& state,
     std::size_t references = 0;
     for (const auto router : scratch.order) {
         for (const auto& arc : topology.adjacency[router]) {
-            if (!usable(arc) || checked_add(scratch.distances[router], arc.cost) !=
+            if (!usable(state, arc) || checked_add(scratch.distances[router], arc.cost) !=
                                     scratch.distances[arc.neighbor]) {
                 continue;
             }

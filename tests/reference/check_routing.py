@@ -91,7 +91,15 @@ class LCG:
 
 def cases():
     for path in sorted((ROOT / 'examples/routing').glob('*.json')):
-        yield json.loads(path.read_text())
+        case = json.loads(path.read_text())
+        yield case
+        if path.stem == 'parallel-asymmetric':
+            # Force destination-rooted routing while keeping the two equal
+            # forward interfaces and their unequal reverse costs.
+            sparse = copy.deepcopy(case)
+            sparse['name'] += '-sparse-origins'
+            sparse['prefixes'] = sparse['prefixes'][::2]
+            yield sparse
     generator = LCG(0x52504632)
     for i in range(80):
         count = 1 + generator.take(8)

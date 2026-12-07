@@ -13,7 +13,7 @@ import sys
 import tempfile
 from collections import deque
 from pathlib import Path
-from check_routing import LCG, cases as routing_cases, oracle, permuted
+from check_routing import LCG, cases as routing_cases, oracle, permuted, scenario
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -164,6 +164,14 @@ def trace_cases(binary):
     yield json.loads(process.stdout)
     for file in sorted((ROOT/'examples/replay').glob('*.json')):
         yield json.loads(file.read_text())
+    # Begin with no routes, then restore a single origin whose prefix indices
+    # differ from canonical text order. Exercise the same writer on each transition.
+    case = scenario('restore-single-origin', 2, [(0, 1, 2, 3)], down_routers=(1,))
+    case['prefixes'] = [{'prefix': prefix, 'origin': 'r1', 'stub_cost': 1}
+                        for prefix in ('10.0.2.0/24', '10.0.10.0/24')]
+    case['events'] = [{'id': f'event-{seq}', 'seq': seq, 'at_ns': seq, 'type': event, 'router': 'r1'}
+                      for seq, event in enumerate(('router_up', 'router_down', 'router_up'), 1)]
+    yield case
     generator = LCG(0x52504633)
     for index, case in enumerate(routing_cases()):
         if index >= 39:
