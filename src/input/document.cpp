@@ -33,14 +33,8 @@ const std::string& Node::Tag() const {
 const std::string& Node::Scalar() const {
     return data_->scalar;
 }
-std::size_t Node::size() const {
-    if (IsSequence()) {
-        return data_->elements.size();
-    }
-    if (IsMap()) {
-        return data_->members.size();
-    }
-    return 0U;
+std::size_t Node::sequence_size() const {
+    return data_->elements.size();
 }
 Node Node::operator[](const std::string_view key) const {
     if (IsMap()) {
@@ -64,25 +58,18 @@ Node Document::make(const YAML::NodeType::value type, const YAML::Mark& mark,
     return Node{&arena.back()};
 }
 
-namespace {
-
-[[noreturn]] void fail(const std::string& source, const YAML::Mark& mark,
-                       const std::string& message) {
+[[noreturn]] void fail_at(const std::string& source, const YAML::Mark& mark,
+                          const std::string& message) {
     throw InputError(source, mark.is_null() ? 0U : mark.line + 1U,
                      mark.is_null() ? 0U : mark.column + 1U, message);
 }
 
+namespace {
+
 bool ascii_iequals(const std::string_view left, const std::string_view right) {
-    if (left.size() != right.size()) {
-        return false;
-    }
-    for (std::size_t index = 0U; index < left.size(); ++index) {
-        if (std::tolower(static_cast<unsigned char>(left[index])) !=
-            std::tolower(static_cast<unsigned char>(right[index]))) {
-            return false;
-        }
-    }
-    return true;
+    return std::ranges::equal(left, right, [](unsigned char a, unsigned char b) {
+        return std::tolower(a) == std::tolower(b);
+    });
 }
 
 bool looks_like_implicit_yaml_non_string(const std::string_view text) {
@@ -127,10 +114,10 @@ void validate_tag(const Node node, const std::string& source) {
                tag == "tag:yaml.org,2002:bool" || tag == "tag:yaml.org,2002:float") {
         matches = node.IsScalar();
     } else {
-        fail(source, node.Mark(), "unsupported YAML tag '" + tag + "'");
+        fail_at(source, node.Mark(), "unsupported YAML tag '" + tag + "'");
     }
     if (!matches) {
-        fail(source, node.Mark(), "YAML tag '" + tag + "' does not match the node type");
+        fail_at(source, node.Mark(), "YAML tag '" + tag + "' does not match the node type");
     }
 }
 
@@ -141,7 +128,7 @@ public:
 
     void OnDocumentStart(const YAML::Mark& mark) override {
         if (documents_++ != 0U) {
-            fail(source_, mark, "exactly one YAML document is supported");
+            fail_at(source_, mark, "exactly one YAML document is supported");
         }
     }
     void OnDocumentEnd() override {}
@@ -155,10 +142,10 @@ public:
     void OnAlias(const YAML::Mark& mark, const YAML::anchor_t anchor) override {
         count_node(mark);
         if (anchor >= anchors_.size() || !anchors_[anchor].node.IsDefined()) {
-            fail(source_, mark, "unresolved YAML alias");
+            fail_at(source_, mark, "unresolved YAML alias");
         }
         if (anchors_[anchor].active) {
-            fail(source_, mark, "recursive YAML aliases are unsupported");
+            fail_at(source_, mark, "recursive YAML aliases are unsupported");
         }
         attach(anchors_[anchor].node);
     }
@@ -187,12 +174,12 @@ private:
 
     void count_node(const YAML::Mark& mark) {
         if (frames_.size() > limits_.max_nesting) {
-            fail(source_, mark,
+            fail_at(source_, mark,
                  "input nesting exceeds the supported depth of " +
                      std::to_string(limits_.max_nesting));
         }
         if (nodes_ >= limits_.max_nodes) {
-            fail(source_, mark,
+            fail_at(source_, mark,
                  "input exceeds the node limit of " + std::to_string(limits_.max_nodes));
         }
         ++nodes_;
@@ -201,7 +188,7 @@ private:
               const std::string& value, const YAML::anchor_t anchor, const bool active) {
         count_node(mark);
         if (value.size() > limits_.max_scalar_bytes) {
-            fail(source_, mark,
+            fail_at(source_, mark,
                  "input exceeds the scalar byte limit of " +
                      std::to_string(limits_.max_scalar_bytes));
         }
@@ -229,14 +216,14 @@ private:
             parent.elements.push_back(node);
         } else if (!frame.key.IsDefined()) {
             if (!node.IsScalar()) {
-                fail(source_, node.Mark(), "mapping keys must be scalar strings");
+                fail_at(source_, node.Mark(), "mapping keys must be scalar strings");
             }
             const std::string key = scalar_string(node, source_, "mapping key");
             if (frame.keys.size() >= limits_.max_collection_entries) {
                 collection_limit(node);
             }
             if (!frame.keys.insert(key).second) {
-                fail(source_, node.Mark(), "duplicate mapping key '" + key + "'");
+                fail_at(source_, node.Mark(), "duplicate mapping key '" + key + "'");
             }
             frame.key = node;
         } else {
@@ -245,7 +232,7 @@ private:
         }
     }
     [[noreturn]] void collection_limit(const Node node) const {
-        fail(source_, node.Mark(),
+        fail_at(source_, node.Mark(),
              "input exceeds the collection entry limit of " +
                  std::to_string(limits_.max_collection_entries));
     }
@@ -280,7 +267,7 @@ class JsonReader final : public nlohmann::json_sax<Json> {
 public:
     JsonReader(const std::string_view text, BoundedBuilder& builder)
         : text_(text), builder_(builder) {
-        if (text_.substr(0U, 3U) == "\xef\xbb\xbf") {
+        if (text_.starts_with("\xef\xbb\xbf")) {
             advance();
             advance();
             advance();
@@ -424,15 +411,15 @@ bool is_decimal_integer_text(const std::string_view text) {
 
 std::string scalar_string(const Node node, const std::string& source, const std::string& field) {
     if (!node.IsScalar()) {
-        fail(source, node.Mark(), field + " must be a string scalar");
+        fail_at(source, node.Mark(), field + " must be a string scalar");
     }
     const std::string& tag = node.Tag();
     if (tag.rfind("tag:yaml.org,2002:", 0U) == 0U && tag != "tag:yaml.org,2002:str") {
-        fail(source, node.Mark(), field + " must be a string, not a tagged YAML value");
+        fail_at(source, node.Mark(), field + " must be a string, not a tagged YAML value");
     }
     const std::string& value = node.Scalar();
     if (tag == "?" && looks_like_implicit_yaml_non_string(value)) {
-        fail(source, node.Mark(),
+        fail_at(source, node.Mark(),
              field + " must be quoted when its value looks numeric or boolean");
     }
     return value;
@@ -443,7 +430,7 @@ Document read_document(const std::string_view text, const std::string& source,
     const std::string extension = std::filesystem::path(source).extension().string();
     const bool force_json = ascii_iequals(extension, ".json");
     std::string_view content = text;
-    if (content.substr(0U, 3U) == "\xef\xbb\xbf") {
+    if (content.starts_with("\xef\xbb\xbf")) {
         content.remove_prefix(3U);
     }
     const std::size_t first = content.find_first_not_of(" \t\r\n");
@@ -451,14 +438,12 @@ Document read_document(const std::string_view text, const std::string& source,
         (first != std::string_view::npos && (content[first] == '{' || content[first] == '['))) {
         Document document;
         BoundedBuilder builder{document, source, limits};
-        builder.OnDocumentStart(YAML::Mark{});
         JsonReader reader{text, builder};
         if (Json::sax_parse(text.begin(), text.end(), &reader)) {
-            builder.OnDocumentEnd();
             return document;
         }
         if (force_json) {
-            fail(source, reader.error_mark, "invalid JSON: " + reader.error_message);
+            fail_at(source, reader.error_mark, "invalid JSON: " + reader.error_message);
         }
         // A flow-style YAML mapping/sequence can start with a JSON delimiter.
         // Only syntax failures fall back; duplicate keys and limits never do.
@@ -471,7 +456,7 @@ Document read_document(const std::string_view text, const std::string& source,
         while (parser.HandleNextDocument(builder)) {
         }
     } catch (const YAML::Exception& error) {
-        fail(source, error.mark, "invalid YAML: " + std::string(error.what()));
+        fail_at(source, error.mark, "invalid YAML: " + std::string(error.what()));
     }
     return document;
 }

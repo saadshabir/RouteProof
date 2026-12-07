@@ -29,7 +29,7 @@ public:
     [[nodiscard]] YAML::Mark Mark() const;
     [[nodiscard]] const std::string& Tag() const;
     [[nodiscard]] const std::string& Scalar() const;
-    [[nodiscard]] std::size_t size() const;
+    [[nodiscard]] std::size_t sequence_size() const;
     [[nodiscard]] Node operator[](std::string_view key) const;
     [[nodiscard]] Node operator[](std::size_t index) const;
     [[nodiscard]] const std::vector<std::pair<Node, Node>>& members() const;
@@ -65,6 +65,8 @@ struct Document {
 
 [[nodiscard]] Document read_document(std::string_view text, const std::string& source,
                                      const InputLimits& limits);
+[[noreturn]] void fail_at(const std::string& source, const YAML::Mark& mark,
+                          const std::string& message);
 [[nodiscard]] std::string scalar_string(Node node, const std::string& source,
                                         const std::string& field);
 [[nodiscard]] bool is_decimal_integer_text(std::string_view text);
