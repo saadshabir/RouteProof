@@ -125,6 +125,7 @@ Json resilience_case(const model::Topology& topology, const forwarding::Tables& 
             const auto* remaining = forwarding::lookup(snapshot.tables, source, route.prefix);
             const auto before = route.next_hops->size();
             const auto after = remaining ? remaining->next_hops->size() : 0;
+            if (remaining && (before <= 1 || after >= before)) { continue; }
             Json identity{{"source", scenario.routers[source].id}, {"prefix", prefix.network.to_string()},
                           {"origin", scenario.routers[prefix.origin].id}};
             if (!remaining) { result["unreachable_routes"].push_back(identity); }
@@ -159,6 +160,8 @@ SimulationOutput simulate_impl(const input::LoadedScenario& loaded, const Simula
     const forwarding::Tables* baseline_tables = nullptr;
     std::set<std::string> baseline_failures;
     std::string snapshot_hash;
+    std::string published_snapshots = "[";
+    std::size_t published_bytes = published_snapshots.size();
     std::size_t physical_bytes = 0;
     std::size_t evaluations = 0, analyses = 0, vertices = 0, edges = 0, routes = 0, hops = 0, bytes = result.dump().size() + 512;
     try {
@@ -169,6 +172,9 @@ SimulationOutput simulate_impl(const input::LoadedScenario& loaded, const Simula
             count + 1 > limits.max_assertion_evaluations / loaded.topology.scenario.assertions.size()) {
             throw spf::ResourceLimit("assertion evaluation budget exceeded");
         }
+        detail::SnapshotWriter writer(loaded.topology);
+        Json snapshot_document;
+        std::string snapshot_routes;
         const auto run = single_failures ? engine::single_failures : engine::replay;
         run(loaded.topology, [&](const engine::Snapshot& snapshot) {
             SnapshotSample sample;
@@ -180,10 +186,11 @@ SimulationOutput simulate_impl(const input::LoadedScenario& loaded, const Simula
             // The baseline initializes these values. On a no-op, replay
             // supplies the same physical state and tables as the last snapshot.
             const bool noop = snapshot.event && !snapshot.applied;
-            Json snapshot_document;
             if (!noop) {
-                snapshot_document = detail::physical_snapshot(loaded.topology, snapshot.state, snapshot.tables);
-                const auto serialized = snapshot_document.dump();
+                snapshot_document = writer.fields(snapshot.state);
+                snapshot_routes = writer.routes(snapshot.tables);
+                std::string serialized;
+                detail::append_with_array(serialized, snapshot_document, "routes", snapshot_routes);
                 physical_bytes = serialized.size();
                 snapshot_hash = picosha2::hash256_hex_string(serialized);
             }
@@ -292,16 +299,18 @@ SimulationOutput simulate_impl(const input::LoadedScenario& loaded, const Simula
                     {"next_hop_references", snapshot.tables.next_hop_references}};
             }
             charge(bytes, event.dump().size(), limits.max_output_bytes, "canonical output byte budget exceeded");
-            if (noop) { snapshot_document = result["snapshots"].back(); }
             snapshot_document.update(identity);
             if (metrics) {
                 sample.destination_analyses = cache.size();
-                sample.retained_snapshots = result["snapshots"].size();
+                sample.retained_snapshots = summary.completed_snapshots;
                 sample.steady_rss_bytes = bench::steady_rss_bytes();
             }
             // Publish a snapshot and all of its assertions together. A failed
             // candidate contributes neither an event nor partial assertions.
-            result["snapshots"].push_back(std::move(snapshot_document));
+            if (summary.completed_snapshots != 0) { published_snapshots += ','; }
+            detail::append_with_array(published_snapshots, snapshot_document, "routes", snapshot_routes);
+            published_bytes = published_snapshots.size();
+            ++summary.completed_snapshots;
             if (single_failures) {
                 if (snapshot.event) {
                     summary.network_requirement_failures += failure_case.at("failed_requirements").size();
@@ -331,24 +340,29 @@ SimulationOutput simulate_impl(const input::LoadedScenario& loaded, const Simula
             }
         }, limits.routing, metrics ? engine::BeforeSnapshot([&] { start = Clock::now(); }) : engine::BeforeSnapshot{});
     } catch (const std::exception& error) {
+        published_snapshots.resize(published_bytes);
         result["status"] = "incomplete";
         result["incomplete_reason"] = error.what();
     }
     if (result["status"] == "incomplete") {
         if (!result.contains("incomplete_reason")) { result["incomplete_reason"] = "incomplete reachability analysis"; }
-        result["completed_snapshots"] = result["snapshots"].size();
+        result["completed_snapshots"] = summary.completed_snapshots;
         result["requested_snapshots"] = count + 1;
     }
-    const auto hash = digest(result);
+    published_snapshots += ']';
+    std::string serialized;
+    detail::append_with_array(serialized, result, "snapshots", published_snapshots);
+    const auto hash = picosha2::hash256_hex_string(serialized);
     result["canonical_sha256"] = hash;
     for (auto& assertion : result["assertions"]) {
         for (auto& finding : assertion["findings"]) { finding["result_sha256"] = hash; }
     }
     summary.status = result.at("status").get<std::string>();
     summary.canonical_sha256 = hash;
-    summary.completed_snapshots = result.at("snapshots").size();
     const auto code = status_code(summary.status);
-    return {result.dump(), code, std::move(summary)};
+    serialized.clear();
+    detail::append_with_array(serialized, result, "snapshots", published_snapshots);
+    return {std::move(serialized), code, std::move(summary)};
 }
 }
 SimulationOutput simulate(const input::LoadedScenario& loaded, const SimulationLimits& limits,

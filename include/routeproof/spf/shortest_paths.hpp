@@ -42,5 +42,9 @@ struct Workspace {
 void compute(const model::Topology& topology, const PhysicalState& state,
              model::RouterIndex source, Workspace& workspace,
              std::size_t max_scratch_next_hops = 4'000'000U);
+// Traverse incoming costs to compute each available router's distance to the
+// origin. Only distances, settled order, and heap storage are used.
+void compute_to_origin(const model::Topology& topology, const PhysicalState& state,
+                       model::RouterIndex origin, Workspace& workspace);
 [[nodiscard]] Distance checked_add(Distance left, Distance right);
 }  // namespace routeproof::spf

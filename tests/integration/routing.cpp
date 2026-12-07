@@ -1,5 +1,6 @@
 #include "routeproof/forwarding/table.hpp"
 #include "routeproof/input/scenario_loader.hpp"
+#include "routeproof/output/baseline.hpp"
 #include <algorithm>
 #include <iostream>
 #include <limits>
@@ -61,6 +62,12 @@ int main(int argc, char** argv) {
         const auto origin = topology.router_index_by_id.at("r5");
         auto state = routeproof::spf::initial_state(topology);
         const auto baseline = routeproof::forwarding::compute(topology, state);
+        rejects<std::invalid_argument>([&]{ (void)routeproof::output::baseline_json(loaded, state, {}); },
+            "baseline serializer accepted a missing router table");
+        auto oversized = baseline;
+        oversized.routers.emplace_back();
+        rejects<std::invalid_argument>([&]{ (void)routeproof::output::baseline_json(loaded, state, oversized); },
+            "baseline serializer accepted an extra router table");
         const auto& owned = topology.prefixes_by_origin[origin];
         const auto* first = routeproof::forwarding::lookup(baseline, source, owned[0]);
         const auto* second = routeproof::forwarding::lookup(baseline, source, owned[1]);
@@ -108,6 +115,12 @@ int main(int argc, char** argv) {
         limits.max_scratch_next_hops = 0;
         rejects<routeproof::spf::ResourceLimit>([&]{ (void)routeproof::forwarding::compute(topology, state, limits); },
             "scratch budget did not reject");
+        auto sparse_scenario = topology.scenario;
+        std::erase_if(sparse_scenario.prefixes, [origin](const auto& prefix) { return prefix.origin != origin; });
+        const auto sparse_topology = routeproof::model::build_topology(std::move(sparse_scenario));
+        rejects<routeproof::spf::ResourceLimit>([&] {
+            (void)routeproof::forwarding::compute(sparse_topology, state, limits);
+        }, "destination-rooted routing bypassed the source scratch budget");
         // An exhausted reused workspace must recover, and merged ECMP must
         // consume exactly the number of unique scratch next-hop references.
         routeproof::spf::Workspace workspace;
@@ -140,6 +153,12 @@ int main(int argc, char** argv) {
         bad_state.available_routers.pop_back();
         rejects<std::invalid_argument>([&]{ (void)routeproof::forwarding::compute(topology, bad_state); },
             "state dimension mismatch accepted");
+        rejects<std::invalid_argument>([&]{ (void)routeproof::output::baseline_json(loaded, bad_state, baseline); },
+            "baseline serializer accepted mismatched router state dimensions");
+        bad_state = state;
+        bad_state.administratively_up_links.pop_back();
+        rejects<std::invalid_argument>([&]{ (void)routeproof::output::baseline_json(loaded, bad_state, baseline); },
+            "baseline serializer accepted mismatched link state dimensions");
         rejects<std::overflow_error>([]{ (void)routeproof::spf::checked_add(routeproof::spf::infinity-1, 1); },
             "distance overflow accepted");
         auto corrupt = baseline;
