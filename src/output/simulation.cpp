@@ -26,10 +26,6 @@ void charge(std::size_t& used, std::size_t count, std::size_t limit, const char*
     if (used > limit || count > limit - used) { throw spf::ResourceLimit(message); }
     used += count;
 }
-Json hop_json(const model::Topology& topology, const spf::NextHop& hop) {
-    return Json{{"neighbor", topology.scenario.routers.at(hop.neighbor).id},
-        {"link", topology.scenario.links.at(hop.link).id}, {"interface", hop.outgoing_interface}};
-}
 Json finding_json(const input::LoadedScenario& loaded, const engine::Snapshot& snapshot,
                   const std::string& hash, const model::ReachabilityAssertion& assertion,
                   const analysis::Finding& finding) {
@@ -42,7 +38,7 @@ Json finding_json(const input::LoadedScenario& loaded, const engine::Snapshot& s
                                      {"metric", route->metric}} : Json{{"kind", "absent"}};
         // Malformed out-of-domain hops are library-only incomplete findings.
         Json hop = step.hop && step.hop->neighbor < scenario.routers.size() && step.hop->link < scenario.links.size()
-            ? hop_json(topology, *step.hop) : Json{{"action", finding.kind}};
+            ? detail::hop_json(topology, *step.hop) : Json{{"action", finding.kind}};
         path.push_back(Json{{"router", scenario.routers[step.router].id},
                             {"next_hop", std::move(hop)}, {"route_decision", std::move(decision)}});
     }
@@ -186,10 +182,7 @@ SimulationOutput simulate_impl(const input::LoadedScenario& loaded, const Simula
             const bool noop = snapshot.event && !snapshot.applied;
             Json snapshot_document;
             if (!noop) {
-                auto baseline = detail::baseline_document(loaded, snapshot.state, snapshot.tables);
-                snapshot_document["available_routers"] = std::move(baseline.at("available_routers"));
-                snapshot_document["administratively_up_links"] = std::move(baseline.at("administratively_up_links"));
-                snapshot_document["routes"] = std::move(baseline.at("routes"));
+                snapshot_document = detail::physical_snapshot(loaded.topology, snapshot.state, snapshot.tables);
                 const auto serialized = snapshot_document.dump();
                 physical_bytes = serialized.size();
                 snapshot_hash = picosha2::hash256_hex_string(serialized);

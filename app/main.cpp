@@ -5,6 +5,7 @@
 #include <chrono>
 #include "routeproof/output/simulation.hpp"
 #include "routeproof/bench/measurement.hpp"
+#include "utf8.hpp"
 #include <filesystem>
 #include <cerrno>
 #include <fcntl.h>
@@ -69,21 +70,8 @@ std::string escape_output(const std::string_view text) {
             escaped += hex[byte >> 4U];
             escaped += hex[byte & 0x0fU];
         } else if (byte >= 0x80U) {
-            const std::size_t width = byte >= 0xc2U && byte <= 0xdfU   ? 2U
-                                      : byte >= 0xe0U && byte <= 0xefU ? 3U
-                                      : byte >= 0xf0U && byte <= 0xf4U ? 4U
-                                                                       : 0U;
-            bool valid = width != 0U && width <= text.size() - index;
-            for (std::size_t offset = 1U; valid && offset < width; ++offset) {
-                const auto continuation = static_cast<unsigned char>(text[index + offset]);
-                valid = continuation >= 0x80U && continuation <= 0xbfU;
-            }
-            if (valid) {
-                const auto second = static_cast<unsigned char>(text[index + 1U]);
-                valid = !((byte == 0xe0U && second < 0xa0U) || (byte == 0xedU && second > 0x9fU) ||
-                          (byte == 0xf0U && second < 0x90U) || (byte == 0xf4U && second > 0x8fU));
-            }
-            if (!valid) {
+            const auto width = routeproof::detail::utf8_width(text.substr(index));
+            if (width == 0) {
                 escaped += "\\x";
                 escaped += hex[byte >> 4U];
                 escaped += hex[byte & 0x0fU];
@@ -135,6 +123,19 @@ void print_version(std::ostream& output) {
            << "result schema: " << routeproof::result_schema_version << "\n";
 }
 
+template <typename Command>
+int run_checked(const char* failure, int failure_code, Command run) {
+    try {
+        return run();
+    } catch (const routeproof::input::InputError& error) {
+        std::cerr << "routeproof: " << escape_output(error.what()) << '\n';
+        return 2;
+    } catch (const std::exception& error) {
+        std::cerr << "routeproof: " << failure << ": " << escape_output(error.what()) << '\n';
+        return failure_code;
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -153,13 +154,14 @@ int main(int argc, char* argv[]) {
         return 2;
     }
 
-    if (std::string_view{argv[1]} == "bench") {
+    const std::string_view command = argv[1];
+    if (command == "bench") {
         std::cerr << "routeproof: bench is source tooling; use python3 tools/run.py bench, or "
                      "python3 tools/bench/run.py --binary /path/to/routeproof\n";
         return 2;
     }
-    if (std::string_view{argv[1]} == "compare" || std::string_view{argv[1]} == "summary") {
-        const bool compare = std::string_view{argv[1]} == "compare";
+    if (command == "compare" || command == "summary") {
+        const bool compare = command == "compare";
         if (compare ? argc < 4 : argc != 3) { print_help(std::cerr); return 2; }
         std::string_view from, to;
         bool scenarios = false;
@@ -173,27 +175,22 @@ int main(int argc, char* argv[]) {
             }
             selector = argv[++i];
         }
-        try {
+        return run_checked("report incomplete", 3, [&] {
             const auto report = compare ? routeproof::output::compare(argv[2], argv[3],
                 from.empty() ? "baseline" : from, to.empty() ? "baseline" : to, scenarios)
                 : routeproof::output::summarize(argv[2]);
             std::cout << report.json;
             return finish_stdout(report.exit_code);
-        } catch (const routeproof::input::InputError& error) {
-            std::cerr << "routeproof: " << escape_output(error.what()) << '\n'; return 2;
-        } catch (const std::exception& error) {
-            std::cerr << "routeproof: report incomplete: " << escape_output(error.what()) << '\n'; return 3;
-        }
+        });
     }
-    if (std::string_view{argv[1]} == "simulate" || std::string_view{argv[1]} == "n-1" || std::string_view{argv[1]} == "explain" ||
-        std::string_view{argv[1]} == "bench-sample") {
-        const bool instrument = std::string_view{argv[1]} == "bench-sample";
-        const bool single_failures = std::string_view{argv[1]} == "n-1";
-        const bool simulate = std::string_view{argv[1]} != "explain";
+    if (command == "simulate" || command == "n-1" || command == "explain" || command == "bench-sample") {
+        const bool instrument = command == "bench-sample";
+        const bool single_failures = command == "n-1";
+        const bool simulate = command != "explain";
         if (argc != 5 || std::string_view{argv[3]} != (simulate ? "--out" : "--assertion")) {
             print_help(std::cerr); return 2;
         }
-        try {
+        return run_checked("operation incomplete", 3, [&] {
             if (!simulate) {
                 const auto explanation = routeproof::output::explain(argv[2], argv[4]);
                 std::cout << explanation.json;
@@ -233,49 +230,30 @@ int main(int argc, char* argv[]) {
             }
             std::cout << "result: " << escape_output((directory / "result.json").string()) << '\n';
             return finish_stdout(result.exit_code);
-        } catch (const routeproof::input::InputError& error) {
-            std::cerr << "routeproof: " << escape_output(error.what()) << '\n'; return 2;
-        } catch (const std::exception& error) {
-            std::cerr << "routeproof: operation incomplete: " << escape_output(error.what()) << '\n'; return 3;
-        }
+        });
     }
 
-    if (std::string_view{argv[1]} == "routes") {
+    if (command == "routes" || command == "validate") {
+        const bool routes = command == "routes";
         if ((argc != 3 && argc != 4) ||
-            (argc == 4 && std::string_view{argv[3]} != "--timing")) {
+            (argc == 4 && std::string_view{argv[3]} != (routes ? "--timing" : "--normalized"))) {
             print_help(std::cerr);
             return 2;
         }
-        try {
+        return run_checked(routes ? "baseline calculation incomplete" : "validation failed", routes ? 3 : 2, [&] {
             const auto loaded = routeproof::input::load_scenario(argv[2]);
-            const auto state = routeproof::spf::initial_state(loaded.topology);
-            const auto start = std::chrono::steady_clock::now();
-            const auto tables = routeproof::forwarding::compute(loaded.topology, state);
-            const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now() - start).count();
-            std::cout << routeproof::output::baseline_json(loaded, state, tables) << '\n';
-            if (argc == 4) {
-                std::cerr << "{\"baseline_compute_ns\":" << elapsed << "}\n";
+            if (routes) {
+                const auto state = routeproof::spf::initial_state(loaded.topology);
+                const auto start = std::chrono::steady_clock::now();
+                const auto tables = routeproof::forwarding::compute(loaded.topology, state);
+                const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - start).count();
+                std::cout << routeproof::output::baseline_json(loaded, state, tables) << '\n';
+                if (argc == 4) {
+                    std::cerr << "{\"baseline_compute_ns\":" << elapsed << "}\n";
+                }
+                return finish_stdout();
             }
-            return finish_stdout();
-        } catch (const routeproof::input::InputError& error) {
-            std::cerr << "routeproof: " << escape_output(error.what()) << '\n';
-            return 2;
-        } catch (const std::exception& error) {
-            std::cerr << "routeproof: baseline calculation incomplete: " << escape_output(error.what()) << '\n';
-            return 3;
-        }
-    }
-
-    if (std::string_view{argv[1]} == "validate") {
-        if ((argc != 3 && argc != 4) ||
-            (argc == 4 && std::string_view{argv[3]} != "--normalized")) {
-            print_help(std::cerr);
-            return 2;
-        }
-        try {
-            const routeproof::input::LoadedScenario loaded =
-                routeproof::input::load_scenario(argv[2]);
             if (argc == 4) {
                 std::cout << loaded.normalized_json << '\n';
                 return finish_stdout();
@@ -291,16 +269,9 @@ int main(int argc, char* argv[]) {
                       << "assertions: " << loaded.topology.scenario.assertions.size() << '\n'
                       << "scenario_sha256: " << loaded.scenario_sha256 << '\n';
             return finish_stdout();
-        } catch (const routeproof::input::InputError& error) {
-            std::cerr << "routeproof: " << escape_output(error.what()) << '\n';
-            return 2;
-        } catch (const std::exception& error) {
-            std::cerr << "routeproof: validation failed: " << escape_output(error.what()) << '\n';
-            return 2;
-        }
+        });
     }
 
-    std::cerr << "routeproof: command not implemented: " << escape_output(argv[1])
-              << "\n";
+    std::cerr << "routeproof: command not implemented: " << escape_output(command) << '\n';
     return 3;
 }

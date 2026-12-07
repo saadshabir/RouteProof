@@ -1,5 +1,6 @@
 #include "routeproof/input/scenario_loader.hpp"
 #include "document.hpp"
+#include "utf8.hpp"
 
 #include <nlohmann/json.hpp>
 #include <picosha2.h>
@@ -9,6 +10,7 @@
 #include <charconv>
 #include <cstdint>
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -48,56 +50,9 @@ std::string location_message(const std::string& source, const std::size_t line,
     return output.str();
 }
 
-[[noreturn]] void fail(const std::string& source, const YAML::Mark& mark,
-                       const std::string& message) {
-    const std::size_t line = mark.is_null() ? 0U : mark.line + 1U;
-    const std::size_t column = mark.is_null() ? 0U : mark.column + 1U;
-    throw InputError(source, line, column, message);
-}
-
 [[noreturn]] void fail(const std::string& source, const Node& node,
                        const std::string& message) {
-    fail(source, node.Mark(), message);
-}
-
-bool utf8_codepoint_count(const std::string_view text, std::size_t& count) {
-    count = 0U;
-    for (std::size_t index = 0U; index < text.size();) {
-        const auto first = static_cast<unsigned char>(text[index]);
-        std::size_t width = 0U;
-        if (first <= 0x7fU) {
-            width = 1U;
-        } else if (first >= 0xc2U && first <= 0xdfU) {
-            width = 2U;
-        } else if (first >= 0xe0U && first <= 0xefU) {
-            width = 3U;
-        } else if (first >= 0xf0U && first <= 0xf4U) {
-            width = 4U;
-        } else {
-            return false;
-        }
-        if (index + width > text.size()) {
-            return false;
-        }
-        for (std::size_t offset = 1U; offset < width; ++offset) {
-            const auto continuation = static_cast<unsigned char>(text[index + offset]);
-            if (continuation < 0x80U || continuation > 0xbfU) {
-                return false;
-            }
-        }
-        if (width >= 3U) {
-            const auto second = static_cast<unsigned char>(text[index + 1U]);
-            if ((first == 0xe0U && second < 0xa0U) ||
-                (first == 0xedU && second > 0x9fU) ||
-                (first == 0xf0U && second < 0x90U) ||
-                (first == 0xf4U && second > 0x8fU)) {
-                return false;
-            }
-        }
-        index += width;
-        ++count;
-    }
-    return true;
+    detail::fail_at(source, node.Mark(), message);
 }
 
 void require_map(const Node& node, const std::string& source,
@@ -116,26 +71,22 @@ void require_sequence(const Node& node, const std::string& source,
 
 void check_fields(const Node& node, const std::string& source,
                   const std::string& path,
-                  const std::vector<std::string_view>& allowed,
-                  const std::vector<std::string_view>& required) {
+                  const std::initializer_list<std::string_view> required,
+                  const std::initializer_list<std::string_view> optional = {}) {
     require_map(node, source, path);
     for (const auto& entry : node.members()) {
         const std::string key = entry.first.Scalar();
-        const bool known = std::find(allowed.begin(), allowed.end(), key) != allowed.end();
-        if (!known) {
+        if (std::ranges::find(required, key) == required.end() &&
+            std::ranges::find(optional, key) == optional.end()) {
             fail(source, entry.first, path + " contains unsupported field '" + key + "'");
         }
     }
     for (const std::string_view field : required) {
-        if (!node[std::string(field)].IsDefined()) {
+        if (!node[field].IsDefined()) {
             fail(source, node, path + " is missing required field '" +
                                    std::string(field) + "'");
         }
     }
-}
-
-Node field(const Node& node, const std::string_view name) {
-    return node[std::string(name)];
 }
 
 std::uint64_t unsigned_integer(const Node& node, const std::string& source,
@@ -170,25 +121,41 @@ std::uint64_t unsigned_integer(const Node& node, const std::string& source,
     return result;
 }
 
-void validate_id(const std::string& value, const Node& node,
-                 const std::string& source, const std::string& field_name) {
-    if (value.empty() || value.size() > 64U ||
-        !((value.front() >= 'A' && value.front() <= 'Z') ||
-          (value.front() >= 'a' && value.front() <= 'z') ||
-          (value.front() >= '0' && value.front() <= '9'))) {
+void validate_id(const std::string& value, const Node& node, const std::string& source,
+                 const std::string& field_name) {
+    const auto alphanumeric = [](const char c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+    };
+    const auto valid = [&](const char c) {
+        return alphanumeric(c) || c == '_' || c == '.' || c == '-';
+    };
+    if (value.empty() || value.size() > 64U || !alphanumeric(value.front()) ||
+        !std::ranges::all_of(value, valid)) {
         fail(source, node, field_name + " must match [A-Za-z0-9][A-Za-z0-9_.-]* "
                                "and contain at most 64 characters");
     }
-    for (const char character : value) {
-        const bool valid = (character >= 'A' && character <= 'Z') ||
-                           (character >= 'a' && character <= 'z') ||
-                           (character >= '0' && character <= '9') ||
-                           character == '_' || character == '.' || character == '-';
-        if (!valid) {
-            fail(source, node, field_name + " must match [A-Za-z0-9][A-Za-z0-9_.-]* "
-                                   "and contain at most 64 characters");
-        }
+}
+
+std::string read_id(const Node& node, const std::string& source, const std::string& field_name) {
+    std::string id = scalar_string(node, source, field_name);
+    validate_id(id, node, source, field_name);
+    return id;
+}
+
+using IndexById = std::map<std::string, std::size_t, std::less<>>;
+
+std::size_t resolve_target(const IndexById& ids, const char* kind, const std::string& id,
+                           const Node& node, const std::string& source, const std::string& field) {
+    const auto target = ids.find(id);
+    if (target == ids.end()) {
+        fail(source, node, field + " references unknown " + kind + " '" + id + "'");
     }
+    return target->second;
+}
+
+std::size_t read_target(const IndexById& ids, const char* kind, const Node& node,
+                        const std::string& source, const std::string& field) {
+    return resolve_target(ids, kind, read_id(node, source, field), node, source, field);
 }
 
 IPv4Address parse_ipv4(const std::string& text, const Node& node,
@@ -215,9 +182,6 @@ IPv4Address parse_ipv4(const std::string& text, const Node& node,
         }
         address = static_cast<std::uint32_t>((address << 8U) | value);
         start = end + 1U;
-    }
-    if (start != text.size() + 1U) {
-        fail(source, node, field_name + " must contain exactly four IPv4 octets");
     }
     return IPv4Address{address};
 }
@@ -268,21 +232,6 @@ bool read_initial_state(const Node& node, const std::string& source,
     }
     fail(source, node, field_name + " must be 'up' or 'down'");
 }
-
-struct RawLink {
-    std::string id;
-    std::string a;
-    std::string b;
-    std::uint16_t cost_ab{};
-    std::uint16_t cost_ba{};
-    bool initially_up{true};
-};
-
-struct RawEvent {
-    Event event;
-    std::string target;
-    YAML::Mark mark;
-};
 
 Json normalized_representation(const Scenario& scenario) {
     Json routers = Json::array();
@@ -346,46 +295,45 @@ Json normalized_representation(const Scenario& scenario) {
 Scenario parse_document(const Node& root, const std::string& source) {
     check_fields(root, source, "scenario",
                  {"schema_version", "name", "model", "routers", "links", "prefixes",
-                  "events", "assertions"},
-                 {"schema_version", "name", "model", "routers", "links", "prefixes",
                   "events", "assertions"});
 
-    const Node schema_node = field(root, "schema_version");
-    if (unsigned_integer(schema_node, source, "schema_version", 1U, 1U) != 1U) {
-        fail(source, schema_node, "only scenario schema_version 1 is supported");
-    }
-    const Node model_node = field(root, "model");
+    unsigned_integer(root["schema_version"], source, "schema_version", 1U, 1U);
+    const Node model_node = root["model"];
     if (scalar_string(model_node, source, "model") != "ospf_spf_v1") {
         fail(source, model_node, "only model 'ospf_spf_v1' is supported");
     }
 
     Scenario scenario;
-    const Node name_node = field(root, "name");
+    const Node name_node = root["name"];
     scenario.name = scalar_string(name_node, source, "name");
-    std::size_t name_characters = 0U;
-    if (!utf8_codepoint_count(scenario.name, name_characters)) {
-        fail(source, name_node, "name must contain valid UTF-8 text");
+    std::size_t name_characters = 0;
+    std::string_view name = scenario.name;
+    while (!name.empty()) {
+        const auto width = routeproof::detail::utf8_width(name);
+        if (width == 0) {
+            fail(source, name_node, "name must contain valid UTF-8 text");
+        }
+        name.remove_prefix(width);
+        ++name_characters;
     }
     if (name_characters == 0U || name_characters > 128U) {
         fail(source, name_node, "name must contain 1..128 characters");
     }
 
-    std::map<std::string, RouterIndex, std::less<>> router_by_id;
+    IndexById router_by_id;
     std::set<std::uint32_t> router_ids;
-    const Node routers_node = field(root, "routers");
+    const Node routers_node = root["routers"];
     require_sequence(routers_node, source, "routers");
-    if (routers_node.size() == 0U) {
+    if (routers_node.sequence_size() == 0U) {
         fail(source, routers_node, "routers must contain at least one router");
     }
-    for (std::size_t index = 0U; index < routers_node.size(); ++index) {
+    for (std::size_t index = 0U; index < routers_node.sequence_size(); ++index) {
         const Node item = routers_node[index];
         const std::string path = "routers[" + std::to_string(index) + "]";
-        check_fields(item, source, path, {"id", "router_id", "initial_state"},
-                     {"id", "router_id"});
-        const Node id_node = field(item, "id");
-        const std::string id = scalar_string(id_node, source, path + ".id");
-        validate_id(id, id_node, source, path + ".id");
-        const Node router_id_node = field(item, "router_id");
+        check_fields(item, source, path, {"id", "router_id"}, {"initial_state"});
+        const Node id_node = item["id"];
+        const std::string id = read_id(id_node, source, path + ".id");
+        const Node router_id_node = item["router_id"];
         const std::string router_id_text =
             scalar_string(router_id_node, source, path + ".router_id");
         const std::uint32_t router_id =
@@ -399,98 +347,75 @@ Scenario parse_document(const Node& root, const std::string& source) {
         }
         scenario.routers.push_back(
             Router{id, router_id,
-                   read_initial_state(field(item, "initial_state"), source,
+                   read_initial_state(item["initial_state"], source,
                                       path + ".initial_state")});
     }
-    std::sort(scenario.routers.begin(), scenario.routers.end(),
-              [](const Router& left, const Router& right) { return left.id < right.id; });
-    router_by_id.clear();
+    std::ranges::sort(scenario.routers, {}, &Router::id);
     for (RouterIndex index = 0U; index < scenario.routers.size(); ++index) {
-        router_by_id.emplace(scenario.routers[index].id, index);
+        router_by_id.at(scenario.routers[index].id) = index;
     }
 
-    std::vector<RawLink> raw_links;
-    std::set<std::string> link_ids;
-    const Node links_node = field(root, "links");
+    IndexById link_by_id;
+    const Node links_node = root["links"];
     require_sequence(links_node, source, "links");
-    for (std::size_t index = 0U; index < links_node.size(); ++index) {
+    for (std::size_t index = 0U; index < links_node.sequence_size(); ++index) {
         const Node item = links_node[index];
         const std::string path = "links[" + std::to_string(index) + "]";
-        check_fields(item, source, path,
-                     {"id", "a", "b", "cost_ab", "cost_ba", "initial_state"},
-                     {"id", "a", "b", "cost_ab", "cost_ba"});
-        const Node id_node = field(item, "id");
-        RawLink link;
-        link.id = scalar_string(id_node, source, path + ".id");
-        validate_id(link.id, id_node, source, path + ".id");
-        if (!link_ids.insert(link.id).second) {
+        check_fields(item, source, path, {"id", "a", "b", "cost_ab", "cost_ba"}, {"initial_state"});
+        const Node id_node = item["id"];
+        Link link;
+        link.id = read_id(id_node, source, path + ".id");
+        if (!link_by_id.emplace(link.id, scenario.links.size()).second) {
             fail(source, id_node, "duplicate link id '" + link.id + "'");
         }
-        const Node a_node = field(item, "a");
-        const Node b_node = field(item, "b");
-        link.a = scalar_string(a_node, source, path + ".a");
-        link.b = scalar_string(b_node, source, path + ".b");
-        validate_id(link.a, a_node, source, path + ".a");
-        validate_id(link.b, b_node, source, path + ".b");
-        if (!router_by_id.contains(link.a)) {
-            fail(source, a_node, path + ".a references unknown router '" + link.a + "'");
-        }
-        if (!router_by_id.contains(link.b)) {
-            fail(source, b_node, path + ".b references unknown router '" + link.b + "'");
-        }
+        const Node a_node = item["a"];
+        const Node b_node = item["b"];
+        const std::string a = scalar_string(a_node, source, path + ".a");
+        const std::string b = scalar_string(b_node, source, path + ".b");
+        validate_id(a, a_node, source, path + ".a");
+        validate_id(b, b_node, source, path + ".b");
+        link.a = resolve_target(router_by_id, "router", a, a_node, source, path + ".a");
+        link.b = resolve_target(router_by_id, "router", b, b_node, source, path + ".b");
         if (link.a == link.b) {
             fail(source, item, path + " cannot connect a router to itself");
         }
         link.cost_ab = static_cast<std::uint16_t>(unsigned_integer(
-            field(item, "cost_ab"), source, path + ".cost_ab", 1U, 65535U));
+            item["cost_ab"], source, path + ".cost_ab", 1U, 65535U));
         link.cost_ba = static_cast<std::uint16_t>(unsigned_integer(
-            field(item, "cost_ba"), source, path + ".cost_ba", 1U, 65535U));
-        link.initially_up = read_initial_state(field(item, "initial_state"), source,
-                                               path + ".initial_state");
+            item["cost_ba"], source, path + ".cost_ba", 1U, 65535U));
+        link.initially_admin_up = read_initial_state(item["initial_state"], source, path + ".initial_state");
+        // Router indices already follow the canonical router ID order.
         if (link.b < link.a) {
             std::swap(link.a, link.b);
             std::swap(link.cost_ab, link.cost_ba);
         }
-        raw_links.push_back(std::move(link));
+        link.interface_a = link.id + "@" + scenario.routers[link.a].id;
+        link.interface_b = link.id + "@" + scenario.routers[link.b].id;
+        scenario.links.push_back(std::move(link));
     }
-    std::sort(raw_links.begin(), raw_links.end(),
-              [](const RawLink& left, const RawLink& right) { return left.id < right.id; });
-    for (const RawLink& link : raw_links) {
-        const RouterIndex a = router_by_id.at(link.a);
-        const RouterIndex b = router_by_id.at(link.b);
-        scenario.links.push_back(Link{link.id, a, b, link.cost_ab, link.cost_ba,
-                                      link.initially_up, link.id + "@" + link.a,
-                                      link.id + "@" + link.b});
-    }
-    std::map<std::string, LinkIndex, std::less<>> link_by_id;
+    std::ranges::sort(scenario.links, {}, &Link::id);
     for (LinkIndex index = 0U; index < scenario.links.size(); ++index) {
-        link_by_id.emplace(scenario.links[index].id, index);
+        link_by_id.at(scenario.links[index].id) = index;
     }
 
-    const Node prefixes_node = field(root, "prefixes");
+    const Node prefixes_node = root["prefixes"];
     require_sequence(prefixes_node, source, "prefixes");
-    if (prefixes_node.size() == 0U) {
+    if (prefixes_node.sequence_size() == 0U) {
         fail(source, prefixes_node, "prefixes must contain at least one prefix");
     }
-    for (std::size_t index = 0U; index < prefixes_node.size(); ++index) {
+    for (std::size_t index = 0U; index < prefixes_node.sequence_size(); ++index) {
         const Node item = prefixes_node[index];
         const std::string path = "prefixes[" + std::to_string(index) + "]";
-        check_fields(item, source, path, {"prefix", "origin", "stub_cost"},
-                     {"prefix", "origin", "stub_cost"});
-        const Node prefix_node = field(item, "prefix");
+        check_fields(item, source, path, {"prefix", "origin", "stub_cost"});
+        const Node prefix_node = item["prefix"];
         const IPv4Prefix network = parse_prefix(
             scalar_string(prefix_node, source, path + ".prefix"), prefix_node, source,
             path + ".prefix");
-        const Node origin_node = field(item, "origin");
-        const std::string origin = scalar_string(origin_node, source, path + ".origin");
-        validate_id(origin, origin_node, source, path + ".origin");
-        const auto router = router_by_id.find(origin);
-        if (router == router_by_id.end()) {
-            fail(source, origin_node, path + ".origin references unknown router '" + origin + "'");
-        }
+        const RouterIndex origin = read_target(router_by_id, "router", item["origin"], source,
+                                               path + ".origin");
         const auto stub_cost = static_cast<std::uint16_t>(unsigned_integer(
-            field(item, "stub_cost"), source, path + ".stub_cost", 1U, 65535U));
-        scenario.prefixes.push_back(Prefix{network, router->second, stub_cost});
+            item["stub_cost"], source, path + ".stub_cost", 1U, 65535U));
+        scenario.prefixes.push_back(Prefix{network, origin, stub_cost});
     }
     std::sort(scenario.prefixes.begin(), scenario.prefixes.end(),
               [](const Prefix& left, const Prefix& right) {
@@ -500,122 +425,88 @@ Scenario parse_document(const Node& root, const std::string& source) {
                                   right.stub_cost);
               });
     std::uint64_t previous_end = 0U;
-    bool first_prefix = true;
     for (const Prefix& prefix : scenario.prefixes) {
-        if (!first_prefix && prefix.network.network.value < previous_end) {
+        if (prefix.network.network.value < previous_end) {
             fail(source, prefixes_node,
                  "prefixes must be disjoint; overlapping prefix '" +
                      prefix.network.to_string() + "'");
         }
         previous_end = prefix.network.end_exclusive();
-        first_prefix = false;
     }
 
-    std::vector<RawEvent> raw_events;
+    constexpr std::array event_types{EventType::link_down, EventType::link_up,
+                                     EventType::router_down, EventType::router_up};
+    std::map<std::uint64_t, YAML::Mark> event_marks;
     std::set<std::string> event_ids;
-    std::set<std::uint64_t> event_sequences;
-    const Node events_node = field(root, "events");
+    const Node events_node = root["events"];
     require_sequence(events_node, source, "events");
-    for (std::size_t index = 0U; index < events_node.size(); ++index) {
+    for (std::size_t index = 0U; index < events_node.sequence_size(); ++index) {
         const Node item = events_node[index];
         const std::string path = "events[" + std::to_string(index) + "]";
-        check_fields(item, source, path,
-                     {"id", "seq", "at_ns", "type", "link", "router"},
-                     {"id", "seq", "at_ns", "type"});
-        const Node id_node = field(item, "id");
-        RawEvent raw;
-        raw.event.id = scalar_string(id_node, source, path + ".id");
-        validate_id(raw.event.id, id_node, source, path + ".id");
-        if (!event_ids.insert(raw.event.id).second) {
-            fail(source, id_node, "duplicate event id '" + raw.event.id + "'");
+        check_fields(item, source, path, {"id", "seq", "at_ns", "type"}, {"link", "router"});
+        const Node id_node = item["id"];
+        Event event;
+        event.id = read_id(id_node, source, path + ".id");
+        if (!event_ids.insert(event.id).second) {
+            fail(source, id_node, "duplicate event id '" + event.id + "'");
         }
-        const Node sequence_node = field(item, "seq");
-        raw.event.sequence = unsigned_integer(sequence_node, source, path + ".seq", 1U,
-                                              kMaximumInputInteger);
-        if (!event_sequences.insert(raw.event.sequence).second) {
+        const Node sequence_node = item["seq"];
+        event.sequence = unsigned_integer(sequence_node, source, path + ".seq", 1U,
+                                          kMaximumInputInteger);
+        if (!event_marks.emplace(event.sequence, item.Mark()).second) {
             fail(source, sequence_node, "event sequence numbers must be unique");
         }
-        raw.event.at_ns = unsigned_integer(field(item, "at_ns"), source, path + ".at_ns", 0U,
-                                            kMaximumInputInteger);
-        const Node type_node = field(item, "type");
+        event.at_ns = unsigned_integer(item["at_ns"], source, path + ".at_ns", 0U,
+                                       kMaximumInputInteger);
+        const Node type_node = item["type"];
         const std::string type = scalar_string(type_node, source, path + ".type");
-        const Node link_node = field(item, "link");
-        const Node router_node = field(item, "router");
-        if (type == "link_down" || type == "link_up") {
-            if (!link_node.IsDefined() || router_node.IsDefined()) {
-                fail(source, item, path + " requires exactly one 'link' target for " + type);
-            }
-            raw.target = scalar_string(link_node, source, path + ".link");
-            validate_id(raw.target, link_node, source, path + ".link");
-            if (!link_by_id.contains(raw.target)) {
-                fail(source, link_node, path + ".link references unknown link '" + raw.target + "'");
-            }
-            raw.event.type = type == "link_down" ? EventType::link_down : EventType::link_up;
-        } else if (type == "router_down" || type == "router_up") {
-            if (!router_node.IsDefined() || link_node.IsDefined()) {
-                fail(source, item, path + " requires exactly one 'router' target for " + type);
-            }
-            raw.target = scalar_string(router_node, source, path + ".router");
-            validate_id(raw.target, router_node, source, path + ".router");
-            if (!router_by_id.contains(raw.target)) {
-                fail(source, router_node, path + ".router references unknown router '" +
-                                               raw.target + "'");
-            }
-            raw.event.type = type == "router_down" ? EventType::router_down : EventType::router_up;
-        } else {
+        const auto parsed_type = std::ranges::find_if(event_types, [&](EventType candidate) {
+            return type == event_type_name(candidate);
+        });
+        if (parsed_type == event_types.end()) {
             fail(source, type_node, path + ".type must be link_down, link_up, router_down, or router_up");
         }
-        raw.mark = item.Mark();
-        raw_events.push_back(std::move(raw));
+        event.type = *parsed_type;
+        const bool link = event.type == EventType::link_down || event.type == EventType::link_up;
+        const char* kind = link ? "link" : "router";
+        const Node target = item[kind];
+        if (!target.IsDefined() || item[link ? "router" : "link"].IsDefined()) {
+            fail(source, item, path + " requires exactly one '" + kind + "' target for " + type);
+        }
+        event.target_index = read_target(link ? link_by_id : router_by_id, kind, target,
+                                         source, path + "." + kind);
+        scenario.events.push_back(std::move(event));
     }
-    std::sort(raw_events.begin(), raw_events.end(), [](const RawEvent& left, const RawEvent& right) {
-        return left.event.sequence < right.event.sequence;
-    });
+    std::ranges::sort(scenario.events, {}, &Event::sequence);
     std::uint64_t previous_at_ns = 0U;
-    bool first_event = true;
-    for (RawEvent& raw : raw_events) {
-        if (!first_event && raw.event.at_ns < previous_at_ns) {
-            fail(source, raw.mark,
-                 "event at_ns values must be nondecreasing in sequence order");
+    for (const Event& event : scenario.events) {
+        if (event.at_ns < previous_at_ns) {
+            detail::fail_at(source, event_marks.at(event.sequence),
+                            "event at_ns values must be nondecreasing in sequence order");
         }
-        previous_at_ns = raw.event.at_ns;
-        first_event = false;
-        if (raw.event.type == EventType::link_down || raw.event.type == EventType::link_up) {
-            raw.event.target_index = link_by_id.at(raw.target);
-        } else {
-            raw.event.target_index = router_by_id.at(raw.target);
-        }
-        scenario.events.push_back(std::move(raw.event));
+        previous_at_ns = event.at_ns;
     }
 
-    const Node assertions_node = field(root, "assertions");
+    const Node assertions_node = root["assertions"];
     require_sequence(assertions_node, source, "assertions");
     std::set<std::string> assertion_ids;
-    for (std::size_t index = 0U; index < assertions_node.size(); ++index) {
+    for (std::size_t index = 0U; index < assertions_node.sequence_size(); ++index) {
         const Node item = assertions_node[index];
         const std::string path = "assertions[" + std::to_string(index) + "]";
         check_fields(item, source, path,
-                     {"id", "type", "source", "destination", "quantifier", "scope"},
                      {"id", "type", "source", "destination", "quantifier", "scope"});
-        const Node id_node = field(item, "id");
-        const std::string id = scalar_string(id_node, source, path + ".id");
-        validate_id(id, id_node, source, path + ".id");
+        const Node id_node = item["id"];
+        const std::string id = read_id(id_node, source, path + ".id");
         if (!assertion_ids.insert(id).second) {
             fail(source, id_node, "duplicate assertion id '" + id + "'");
         }
-        const Node type_node = field(item, "type");
+        const Node type_node = item["type"];
         if (scalar_string(type_node, source, path + ".type") != "must_reach") {
             fail(source, type_node, "only assertion type 'must_reach' is supported");
         }
-        const Node source_node = field(item, "source");
-        const std::string source_id = scalar_string(source_node, source, path + ".source");
-        validate_id(source_id, source_node, source, path + ".source");
-        const auto source_router = router_by_id.find(source_id);
-        if (source_router == router_by_id.end()) {
-            fail(source, source_node, path + ".source references unknown router '" +
-                                          source_id + "'");
-        }
-        const Node destination_node = field(item, "destination");
+        const RouterIndex source_router = read_target(router_by_id, "router", item["source"], source,
+                                                      path + ".source");
+        const Node destination_node = item["destination"];
         const IPv4Address destination = parse_ipv4(
             scalar_string(destination_node, source, path + ".destination"), destination_node,
             source, path + ".destination");
@@ -631,21 +522,18 @@ Scenario parse_document(const Node& root, const std::string& source) {
         }
         const PrefixIndex destination_prefix = static_cast<PrefixIndex>(
             std::distance(scenario.prefixes.begin(), std::prev(next_prefix)));
-        const Node quantifier_node = field(item, "quantifier");
+        const Node quantifier_node = item["quantifier"];
         if (scalar_string(quantifier_node, source, path + ".quantifier") != "all") {
             fail(source, quantifier_node, "only quantifier 'all' is supported");
         }
-        const Node scope_node = field(item, "scope");
+        const Node scope_node = item["scope"];
         if (scalar_string(scope_node, source, path + ".scope") != "every_snapshot") {
             fail(source, scope_node, "only scope 'every_snapshot' is supported");
         }
         scenario.assertions.push_back(ReachabilityAssertion{
-            id, source_router->second, destination, destination_prefix});
+            id, source_router, destination, destination_prefix});
     }
-    std::sort(scenario.assertions.begin(), scenario.assertions.end(),
-              [](const ReachabilityAssertion& left, const ReachabilityAssertion& right) {
-                  return left.id < right.id;
-              });
+    std::ranges::sort(scenario.assertions, {}, &ReachabilityAssertion::id);
 
     std::uint64_t maximum_directional_cost = 0U;
     for (const Link& link : scenario.links) {
@@ -668,13 +556,6 @@ Scenario parse_document(const Node& root, const std::string& source) {
     if (maximum_directional_cost != 0U &&
         maximum_simple_edges > (kOspfInfinity - 1U - maximum_stub_cost) /
                                    maximum_directional_cost) {
-        fail(source, root,
-             "cost bound (R - 1) * maximum_directional_cost + maximum_stub_cost must be "
-             "less than 0x00ffffff");
-    }
-    const std::uint64_t cost_bound = maximum_simple_edges * maximum_directional_cost +
-                                     maximum_stub_cost;
-    if (cost_bound >= kOspfInfinity) {
         fail(source, root,
              "cost bound (R - 1) * maximum_directional_cost + maximum_stub_cost must be "
              "less than 0x00ffffff");

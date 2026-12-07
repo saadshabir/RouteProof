@@ -6,10 +6,15 @@
 #include <utility>
 
 namespace routeproof::output {
-nlohmann::json detail::baseline_document(const input::LoadedScenario& loaded, const spf::PhysicalState& state,
+nlohmann::json detail::hop_json(const model::Topology& topology, const spf::NextHop& hop) {
+    return {{"neighbor", topology.scenario.routers.at(hop.neighbor).id},
+            {"link", topology.scenario.links.at(hop.link).id}, {"interface", hop.outgoing_interface}};
+}
+
+nlohmann::json detail::physical_snapshot(const model::Topology& topology, const spf::PhysicalState& state,
                                          const forwarding::Tables& tables) {
     using Json = nlohmann::json;
-    const auto& scenario = loaded.topology.scenario;
+    const auto& scenario = topology.scenario;
     Json routers = Json::array(), links = Json::array(), rows = Json::array();
     std::vector<std::string> prefix_text;
     prefix_text.reserve(scenario.prefixes.size());
@@ -38,8 +43,7 @@ nlohmann::json detail::baseline_document(const input::LoadedScenario& loaded, co
         Json hops = Json::array();
         hops.get_ref<Json::array_t&>().reserve(route.next_hops->size());
         for (const auto& hop : *route.next_hops) {
-            hops.push_back(Json{{"neighbor", scenario.routers[hop.neighbor].id},
-                {"link", scenario.links[hop.link].id}, {"interface", hop.outgoing_interface}});
+            hops.push_back(hop_json(topology, hop));
         }
         Json entry{{"router", scenario.routers[row.source].id},
             {"prefix", prefix_text[route.prefix]}, {"origin", scenario.routers[prefix.origin].id},
@@ -54,16 +58,15 @@ nlohmann::json detail::baseline_document(const input::LoadedScenario& loaded, co
             links.push_back(scenario.links[index].id);
         }
     }
-    Json document{{"schema_version", 1}, {"model", model_id}, {"kind", "baseline_routes"},
-        {"scenario_sha256", loaded.scenario_sha256}, {"route_entries", tables.route_entries},
-        {"next_hop_references", tables.next_hop_references}};
-    document["available_routers"] = std::move(routers);
-    document["administratively_up_links"] = std::move(links);
-    document["routes"] = std::move(rows);
-    return document;
+    return Json{{"available_routers", std::move(routers)},
+                {"administratively_up_links", std::move(links)}, {"routes", std::move(rows)}};
 }
 std::string baseline_json(const input::LoadedScenario& loaded, const spf::PhysicalState& state,
                           const forwarding::Tables& tables) {
-    return detail::baseline_document(loaded, state, tables).dump();
+    auto document = detail::physical_snapshot(loaded.topology, state, tables);
+    document.update(nlohmann::json{{"schema_version", 1}, {"model", model_id}, {"kind", "baseline_routes"},
+        {"scenario_sha256", loaded.scenario_sha256}, {"route_entries", tables.route_entries},
+        {"next_hop_references", tables.next_hop_references}});
+    return document.dump();
 }
 }

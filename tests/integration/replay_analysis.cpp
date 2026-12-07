@@ -107,7 +107,7 @@ int main(int argc, char** argv) {
         // Exhaust the 64 FIB edge subsets at a/b/c. This independent tiny
         // reference follows every reachable edge using three-color traversal.
         // It rejects both drops and gray-vertex revisits, including cycles
-        // whose other branch reaches d. The production checker uses iterative SCC classification.
+        // whose other branch reaches d.
         for (unsigned mask = 0; mask < 64; ++mask) {
             auto supplied = baseline;
             for (const auto router : {a,b,c}) {

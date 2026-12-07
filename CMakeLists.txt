@@ -56,6 +56,11 @@ else()
         "Supported compilers are GCC 12.5.0+, Clang 18.1.8+, and Apple Clang 21.0.0+")
 endif()
 
+function(routeproof_cpp_target target)
+    set_target_properties(${target} PROPERTIES CXX_EXTENSIONS OFF)
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+endfunction()
+
 add_library(routeproof_core STATIC
     src/input/document.cpp
     src/input/scenario_loader.cpp
@@ -71,10 +76,8 @@ add_library(routeproof_core STATIC
 )
 
 target_compile_features(routeproof_core PUBLIC cxx_std_20)
-set_target_properties(routeproof_core PROPERTIES
-    CXX_EXTENSIONS OFF
-)
-target_include_directories(routeproof_core PUBLIC include)
+routeproof_cpp_target(routeproof_core)
+target_include_directories(routeproof_core PUBLIC include PRIVATE src)
 target_link_libraries(routeproof_core PRIVATE
     yaml-cpp::yaml-cpp
     nlohmann_json::nlohmann_json
@@ -86,86 +89,51 @@ target_compile_definitions(routeproof_core
 )
 
 add_executable(routeproof app/main.cpp)
-set_target_properties(routeproof PROPERTIES CXX_EXTENSIONS OFF)
+routeproof_cpp_target(routeproof)
+target_include_directories(routeproof PRIVATE src)
 target_link_libraries(routeproof PRIVATE routeproof_core)
 
 if(BUILD_TESTING)
     include(CTest)
     find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
-    add_executable(routeproof_topology_check tests/integration/physical_topology.cpp)
-    set_target_properties(routeproof_topology_check PROPERTIES CXX_EXTENSIONS OFF)
-    target_link_libraries(routeproof_topology_check PRIVATE routeproof_core)
-    add_test(NAME input.physical_topology
-        COMMAND routeproof_topology_check
-                "${CMAKE_CURRENT_SOURCE_DIR}/examples/input/valid/physical-state.yaml")
-    add_test(NAME input.input_fixtures
-        COMMAND "${Python3_EXECUTABLE}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/tools/input/validate_fixtures.py"
-                "$<TARGET_FILE:routeproof>")
-    add_executable(routeproof_input_limits_check tests/integration/input_limits.cpp)
-    set_target_properties(routeproof_input_limits_check PROPERTIES CXX_EXTENSIONS OFF)
-    target_link_libraries(routeproof_input_limits_check PRIVATE routeproof_core)
-    add_test(NAME input.input_limits
-        COMMAND routeproof_input_limits_check
-                "${CMAKE_CURRENT_SOURCE_DIR}/examples/input/valid/diamond.yaml")
-    add_test(NAME input.input_regressions
-        COMMAND "${Python3_EXECUTABLE}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/tools/input/validate_regressions.py"
-                "$<TARGET_FILE:routeproof>")
-    set_tests_properties(input.input_regressions PROPERTIES TIMEOUT 60)
-    add_executable(routeproof_routing_check tests/integration/routing.cpp)
-    set_target_properties(routeproof_routing_check PROPERTIES CXX_EXTENSIONS OFF)
-    target_link_libraries(routeproof_routing_check PRIVATE routeproof_core)
-    add_test(NAME routing.routing_contract COMMAND routeproof_routing_check
-        "${CMAKE_CURRENT_SOURCE_DIR}/examples/routing/merged-ecmp.json")
-    add_test(NAME routing.independent_oracle COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/reference/check_routing.py" "$<TARGET_FILE:routeproof>")
-    set_tests_properties(routing.routing_contract routing.independent_oracle PROPERTIES TIMEOUT 60)
-    add_executable(routeproof_replay_check tests/integration/replay_analysis.cpp)
-    set_target_properties(routeproof_replay_check PROPERTIES CXX_EXTENSIONS OFF)
-    target_link_libraries(routeproof_replay_check PRIVATE routeproof_core)
-    add_test(NAME replay.replay_checker COMMAND routeproof_replay_check
-        "${CMAKE_CURRENT_SOURCE_DIR}/examples/diamond-failures.yaml")
-    add_test(NAME replay.independent_replay COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/reference/check_replay.py" "$<TARGET_FILE:routeproof>")
-    set_tests_properties(replay.replay_checker replay.independent_replay PROPERTIES TIMEOUT 60)
-    add_test(NAME reports.semantic_comparisons COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/check_comparisons.py" "$<TARGET_FILE:routeproof>"
-        "${CMAKE_CURRENT_SOURCE_DIR}/examples/diamond-failures.yaml")
-    set_tests_properties(reports.semantic_comparisons PROPERTIES TIMEOUT 60)
-    add_executable(routeproof_single_failures_check tests/integration/single_failures.cpp)
-    set_target_properties(routeproof_single_failures_check PROPERTIES CXX_EXTENSIONS OFF)
-    target_link_libraries(routeproof_single_failures_check PRIVATE routeproof_core nlohmann_json::nlohmann_json)
-    add_test(NAME resilience.single_failures COMMAND routeproof_single_failures_check
-        "${CMAKE_CURRENT_SOURCE_DIR}/examples/diamond-failures.yaml")
-    add_test(NAME resilience.independent_oracle COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/reference/check_single_failures.py" "$<TARGET_FILE:routeproof>")
-    set_tests_properties(resilience.single_failures resilience.independent_oracle PROPERTIES TIMEOUT 60)
-    add_test(NAME frr.offline_harness COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/frr/check_frr.py" "$<TARGET_FILE:routeproof>")
-    set_tests_properties(frr.offline_harness PROPERTIES TIMEOUT 60)
-    add_test(NAME bench.harness_contract COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench/check_bench.py" "$<TARGET_FILE:routeproof>")
-    set_tests_properties(bench.harness_contract PROPERTIES TIMEOUT 60)
-    add_test(NAME workflows.acceptance_contract COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/workflows/check_workflows.py" "$<TARGET_FILE:routeproof>")
-    set_tests_properties(workflows.acceptance_contract PROPERTIES TIMEOUT 60)
-    add_test(NAME workflows.launcher_contract COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/workflows/check_launcher.py")
-    set_tests_properties(workflows.launcher_contract PROPERTIES TIMEOUT 60)
-endif()
 
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
-    foreach(target routeproof_core routeproof)
-        target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
-    endforeach()
-    if(BUILD_TESTING)
-        target_compile_options(routeproof_topology_check PRIVATE -Wall -Wextra -Wpedantic)
-        target_compile_options(routeproof_replay_check PRIVATE -Wall -Wextra -Wpedantic)
-        target_compile_options(routeproof_routing_check PRIVATE -Wall -Wextra -Wpedantic)
-        target_compile_options(routeproof_input_limits_check PRIVATE -Wall -Wextra -Wpedantic)
-        target_compile_options(routeproof_single_failures_check PRIVATE -Wall -Wextra -Wpedantic)
-    endif()
+    function(routeproof_add_cpp_check name target source fixture)
+        add_executable(${target} "tests/integration/${source}")
+        routeproof_cpp_target(${target})
+        target_link_libraries(${target} PRIVATE routeproof_core ${ARGN})
+        add_test(NAME ${name} COMMAND ${target} "${CMAKE_CURRENT_SOURCE_DIR}/examples/${fixture}")
+    endfunction()
+
+    function(routeproof_add_python_check name script)
+        add_test(NAME ${name} COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/${script}" ${ARGN})
+    endfunction()
+
+    set(routeproof_cli "$<TARGET_FILE:routeproof>")
+    set(routeproof_diamond "diamond-failures.yaml")
+    routeproof_add_cpp_check(input.physical_topology routeproof_topology_check physical_topology.cpp input/valid/physical-state.yaml)
+    routeproof_add_python_check(input.input_fixtures tools/input/validate_fixtures.py "${routeproof_cli}")
+    routeproof_add_cpp_check(input.input_limits routeproof_input_limits_check input_limits.cpp input/valid/diamond.yaml)
+    routeproof_add_python_check(input.input_regressions tools/input/validate_regressions.py "${routeproof_cli}")
+    routeproof_add_cpp_check(routing.routing_contract routeproof_routing_check routing.cpp routing/merged-ecmp.json)
+    routeproof_add_python_check(routing.independent_oracle tests/reference/check_routing.py "${routeproof_cli}")
+    routeproof_add_cpp_check(replay.replay_checker routeproof_replay_check replay_analysis.cpp "${routeproof_diamond}")
+    routeproof_add_python_check(replay.independent_replay tests/reference/check_replay.py "${routeproof_cli}")
+    routeproof_add_python_check(reports.semantic_comparisons tests/integration/check_comparisons.py
+        "${routeproof_cli}" "${CMAKE_CURRENT_SOURCE_DIR}/examples/${routeproof_diamond}")
+    routeproof_add_cpp_check(resilience.single_failures routeproof_single_failures_check single_failures.cpp
+        "${routeproof_diamond}" nlohmann_json::nlohmann_json)
+    routeproof_add_python_check(resilience.independent_oracle tests/reference/check_single_failures.py "${routeproof_cli}")
+    routeproof_add_python_check(frr.offline_harness tests/frr/check_frr.py "${routeproof_cli}")
+    routeproof_add_python_check(bench.harness_contract tests/bench/check_bench.py "${routeproof_cli}")
+    routeproof_add_python_check(workflows.acceptance_contract tests/workflows/check_workflows.py "${routeproof_cli}")
+    routeproof_add_python_check(workflows.launcher_contract tests/workflows/check_launcher.py)
+    set_tests_properties(
+        input.input_regressions routing.routing_contract routing.independent_oracle
+        replay.replay_checker replay.independent_replay reports.semantic_comparisons
+        resilience.single_failures resilience.independent_oracle frr.offline_harness
+        bench.harness_contract workflows.acceptance_contract workflows.launcher_contract
+        PROPERTIES TIMEOUT 60)
 endif()
 
 include(cmake/Installation.cmake)

@@ -4,7 +4,8 @@
 #include <nlohmann/json_fwd.hpp>
 
 namespace routeproof::output::detail {
-// Shared by the diagnostic CLI and replay; serialization happens at the caller.
-[[nodiscard]] nlohmann::json baseline_document(const input::LoadedScenario& loaded,
+// The physical fields are also the projection that replay hashes.
+[[nodiscard]] nlohmann::json physical_snapshot(const model::Topology& topology,
     const spf::PhysicalState& state, const forwarding::Tables& tables);
+[[nodiscard]] nlohmann::json hop_json(const model::Topology& topology, const spf::NextHop& hop);
 }

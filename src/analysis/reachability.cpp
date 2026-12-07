@@ -3,6 +3,7 @@
 #include <deque>
 #include <set>
 #include <tuple>
+#include <utility>
 
 namespace routeproof::analysis {
 namespace {
@@ -73,13 +74,16 @@ DestinationAnalysis::DestinationAnalysis(const model::Topology& topology, const 
     if (count > limits.max_vertices) { throw spf::ResourceLimit("destination vertex budget exceeded"); }
     nodes_.resize(count); safe_.resize(count);
     std::vector<std::vector<model::RouterIndex>> predecessors(count);
-    std::vector<bool> blocked(count);
+    std::vector<std::size_t> unresolved(count);
     std::deque<model::RouterIndex> queue;
     std::size_t edges = 0;
     for (model::RouterIndex source = 0; source < count; ++source) {
         auto& node = nodes_[source];
         node.terminal = terminal(topology, state, tables, prefix, source);
-        if (!node.terminal.empty() && node.terminal != "deliver") { blocked[source] = true; }
+        if (node.terminal == "deliver") {
+            safe_[source] = true;
+            queue.push_back(source);
+        }
         if (!node.terminal.empty()) { continue; }
         const auto* route = forwarding::lookup(tables, source, prefix);
         if (route->next_hops->size() > limits.max_edges - edges) {
@@ -93,65 +97,26 @@ DestinationAnalysis::DestinationAnalysis(const model::Topology& topology, const 
                    std::tie(right.neighbor, right.link, right.outgoing_interface);
         });
         hops.erase(std::unique(hops.begin(), hops.end()), hops.end());
+        unresolved[source] = hops.size();
         for (const auto& hop : hops) {
             auto failure = edge_failure(topology, state, source, hop);
-            node.edges.push_back({hop, failure});
             if (failure.empty()) { predecessors[hop.neighbor].push_back(source); }
-            else { blocked[source] = true; }
+            node.edges.push_back({hop, std::move(failure)});
         }
     }
-    // Iterative Kosaraju SCC decomposition. A reachable cyclic SCC is a
-    // possible nonterminating ECMP choice even when it has a delivery exit.
-    // No recursion and no enumeration of complete paths.
-    std::vector<bool> visited(count);
-    std::vector<model::RouterIndex> finish;
-    std::vector<std::pair<model::RouterIndex, std::size_t>> stack;
-    for (model::RouterIndex root = 0; root < count; ++root) {
-        if (visited[root]) { continue; }
-        visited[root] = true; stack.emplace_back(root, 0);
-        while (!stack.empty()) {
-            auto& [router, next] = stack.back();
-            const auto& outgoing = nodes_[router].edges;
-            if (next == outgoing.size()) {
-                finish.push_back(router); stack.pop_back(); continue;
-            }
-            const auto& edge = outgoing[next++];
-            if (edge.failure.empty() && !visited[edge.hop.neighbor]) {
-                visited[edge.hop.neighbor] = true; stack.emplace_back(edge.hop.neighbor, 0);
-            }
-        }
-    }
-    visited.assign(count, false);
-    std::vector<model::RouterIndex> members, pending;
-    for (auto it = finish.rbegin(); it != finish.rend(); ++it) {
-        if (visited[*it]) { continue; }
-        visited[*it] = true; pending.push_back(*it); members.clear();
-        while (!pending.empty()) {
-            const auto router = pending.back(); pending.pop_back(); members.push_back(router);
-            for (const auto parent : predecessors[router]) {
-                if (!visited[parent]) { visited[parent] = true; pending.push_back(parent); }
-            }
-        }
-        bool cyclic = members.size() > 1;
-        if (!cyclic) {
-            for (const auto& edge : nodes_[members.front()].edges) {
-                cyclic = cyclic || (edge.failure.empty() && edge.hop.neighbor == members.front());
-            }
-        }
-        if (cyclic) { for (const auto router : members) { blocked[router] = true; } }
-    }
-    // Reverse traversal marks every source with any branch leading to a bad
-    // terminal, unusable edge, or cycle. All other vertices universally deliver.
-    for (model::RouterIndex router = 0; router < count; ++router) {
-        if (blocked[router]) { queue.push_back(router); }
-    }
+    // Prove delivery backwards from the destination. Each usable interface
+    // contributes one predecessor entry, while unusable edges never resolve.
+    // A cycle always has an unresolved branch, even with an exit to delivery.
     while (!queue.empty()) {
-        const auto bad = queue.front(); queue.pop_front();
-        for (const auto parent : predecessors[bad]) {
-            if (!blocked[parent]) { blocked[parent] = true; queue.push_back(parent); }
+        const auto router = queue.front();
+        queue.pop_front();
+        for (const auto source : predecessors[router]) {
+            if (--unresolved[source] == 0) {
+                safe_[source] = true;
+                queue.push_back(source);
+            }
         }
     }
-    for (model::RouterIndex router = 0; router < count; ++router) { safe_[router] = !blocked[router]; }
 }
 std::optional<Finding> DestinationAnalysis::check(const model::RouterIndex source) const {
     if (source >= nodes_.size()) { throw std::invalid_argument("unknown analysis source"); }
