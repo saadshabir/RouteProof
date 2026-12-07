@@ -1,109 +1,96 @@
 # RouteProof
 
-RouteProof is a C++20 tool that computes single-area OSPF-style routes and complete
-ECMP sets, tests independent single failures or replays authored failures and
-restoration, and checks whether every forwarding branch delivers traffic. Each
-failure or event produces a converged snapshot.
+RouteProof checks whether traffic can still reach a destination after links or routers fail.
+Describe a topology and its reachability requirements in YAML or JSON. The C++20 engine
+computes the converged routes for a single IPv4 OSPF-style area and checks every
+equal-cost multipath (ECMP) forwarding branch. A failed check includes a witness
+showing where delivery breaks.
 
-The v0.1 implementation and acceptance are complete. See the
-[acceptance checklist](docs/acceptance.md) for scope and evidence, and the
-[model contract](docs/model.md) for routing semantics, resource limits, schemas
-and exit codes.
+Use `simulate` to replay a specific sequence of failures and restorations. Use
+`n-1` to test each operational link and available router independently from the
+same starting topology. Both evaluate forwarding after convergence. Detection
+delays and transient routing behavior are outside the [model](docs/model.md).
 
-## Install
+## Run the diamond example
 
-Version tags publish Linux and macOS archives, with SHA-256 checksums, on
-[GitHub Releases](https://github.com/saadshabir/RouteProof/releases). Each archive
-contains `bin/routeproof`, examples, schemas, documentation and dependency
-licenses. Extract it anywhere and add its `bin` directory to `PATH`; running the
-CLI requires neither Python nor a development checkout. See
-[installation](docs/installation.md) for platforms, checksum verification,
-source installation and local packaging.
+**From a binary archive.** Choose the Linux or macOS archive for your architecture,
+verify its checksum, and extract it. From the extracted directory, run the commands
+below. The native CLI runs without Python. [Downloads](https://github.com/saadshabir/RouteProof/releases) · [Installation and checksum instructions](docs/installation.md)
 
 ```sh
+export PATH="$PWD/bin:$PATH"
+scenario=share/routeproof/examples/diamond-failures.yaml
 routeproof --version
-routeproof simulate /path/to/scenario.yaml --out results/my-scenario
 ```
 
-## Develop from source
-
-Requires Git, Python 3.9+, CMake 3.25.2+, Ninja 1.11.1+, and GCC 12.5.0+,
-upstream Clang 18.1.8+, or Apple Clang 21.0.0+.
+**From source.** The launcher requires Git, Python 3.9+, CMake 3.25.2+, Ninja
+1.11.1+, and GCC 12.5.0+, upstream Clang 18.1.8+, or Apple Clang 21.0.0+.
+The first build fetches pinned dependencies.
 
 ```sh
 git clone https://github.com/saadshabir/RouteProof.git
 cd RouteProof
-python3 tools/run.py demo --out results/diamond-demo
+python3 tools/run.py build
+export PATH="$PWD/build/host-release:$PATH"
+scenario=examples/diamond-failures.yaml
 ```
 
-The launcher builds Release and fetches [pinned dependencies](cmake/Dependencies.cmake)
-on first use. It reconfigures when build configuration, tools or environment change;
-unchanged launches go straight to the incremental build. Presets with external
-includes use automatic configuration. The checked demo exits 0 when all six
-snapshots and the two expected reachability failures match. Use fresh output
-paths for each run.
-
-## Essential commands
+With either setup, replay the five events in the diamond. Use a fresh output
+directory. The simulation writes `result.json` and exits **1** because the
+scenario deliberately breaks its reachability requirement.
 
 ```sh
-python3 tools/run.py validate examples/input/valid/diamond.yaml --normalized
-python3 tools/run.py routes examples/routing/merged-ecmp.json
-python3 tools/run.py simulate examples/diamond-failures.yaml --out results/diamond
-python3 tools/run.py n-1 examples/diamond-failures.yaml --out results/diamond-n-1
-python3 tools/run.py summary results/diamond/result.json
-python3 tools/run.py compare results/diamond/result.json results/diamond/result.json --from event-1 --to event-2
-python3 tools/run.py compare before.yaml after.yaml --scenarios
-python3 tools/run.py explain results/diamond/result.json --assertion a-to-d
-python3 tools/run.py bench --profile benchmarks/profiles/sparse-small.json --out results/bench
-python3 tools/run.py test
+routeproof simulate "$scenario" --out results/diamond
+routeproof explain results/diamond/result.json --assertion a-to-d
 ```
 
-`simulate` and `explain` return 1 for this diamond's two expected broken
-requirements. `python3 tools/run.py --help` lists launcher commands. The `frr`
-command runs the lab matrix; live labs require Linux, Docker, Containerlab and a
-pinned FRR image.
+Router `a` must reach `10.10.4.1`, which belongs to a prefix on router `d`.
+The explanation distinguishes a partition from an unavailable destination.
 
-`compare` reports added and withdrawn routes, metric and ECMP next-hop changes,
-and newly failing or recovered assertions. `summary` shows which routers,
-prefixes, and assertions were affected across a replay or an N−1 sweep, with
-counts per event or failure case. Both commands emit JSON. See the
-[report contract](docs/model.md#semantic-comparisons-and-run-summaries) for
-snapshot selection and status handling.
+| Snapshot | Change | Next hops from `a` | Finding |
+| --- | --- | --- | --- |
+| Baseline | All links up | `b` and `c` | Pass |
+| `event-1` | Link `bd` goes down | `c` | Pass |
+| `event-2` | Link `cd` goes down | None | `no_route` |
+| `event-3` | Link `bd` comes back | `b` | Pass |
+| `event-4` | Router `d` goes down | None | `destination_down` |
+| `event-5` | Router `d` comes back | `b` | Pass (`cd` is still down) |
 
-`n-1` automatically tests each operational link and available router from the
-same initial state, ignoring the scenario's authored events (`events: []` works).
-Its `result.json` lists failed requirements, source/destination outages, lost
-routes, and reduced ECMP next-hop counts for each failure. Endpoint outages are
-reported separately from the network's resilience status; baseline requirement
-failures still fail the check. The diamond passes N−1 while losing ECMP
-redundancy under six failures. See the [N−1 contract](docs/model.md#automatic-single-failure-testing-n1)
-for status, coverage, and redundancy definitions.
-
-For manual builds or repeated direct executable use:
+Run the same topology through an N−1 sweep. All eight single failures preserve
+delivery whenever both endpoints survive. The report records two endpoint
+outages and six ECMP redundancy reductions. The sweep exits **0**.
 
 ```sh
-cmake --preset host-release
-cmake --build --preset host-release
-build/host-release/routeproof --version
-ctest --test-dir build/host-release --output-on-failure
+routeproof n-1 "$scenario" --out results/diamond-n-1
+routeproof summary results/diamond-n-1/result.json
 ```
 
-Compiler gates use `gcc-debug` with `ROUTEPROOF_GCC_CXX=/path/to/g++` and
-`clang-debug` with `ROUTEPROOF_CLANG_CXX=/path/to/clang++`. Linux also has
-`linux-gcc-debug` and `linux-clang-debug`; `host-sanitizers` enables ASan/UBSan.
+## Inspect a scenario or result
 
-## Documentation and validation
+| Command | What it shows |
+| --- | --- |
+| `routeproof validate "$scenario" --normalized` | Validates the input and prints the normalized scenario. |
+| `routeproof routes "$scenario"` | Lists baseline routes, metrics, and all equal-cost next-hop interfaces. |
+| `routeproof summary results/diamond/result.json` | Summarizes route changes and affected assertions across the replay. |
+| `routeproof compare results/diamond/result.json results/diamond/result.json --from event-1 --to event-2` | Shows which routes disappeared and which assertions began failing when the second link went down. |
 
-- [Model contract](docs/model.md): input validation, forwarding, replay, explanations and budgets.
-- [Installation](docs/installation.md): standalone binaries, CMake install rules and release packaging.
-- [Acceptance checklist](docs/acceptance.md): v0.1 scope and completion evidence.
-- [FRRouting validation](docs/validation.md): offline generation and live lab procedures.
-- [Benchmarks](docs/benchmarks.md): frozen workloads, measurement boundaries and reproduction.
-- [Local Linux testing](docs/local-linux-testing.md): OrbStack setup and Linux checks on macOS.
-- [Validation evidence](evidence/README.md): receipts grouped by capability.
-- [Scenario examples](examples/input/README.md) and [schemas](schemas): supported inputs and outputs.
+Use `routeproof compare before.yaml after.yaml --scenarios` to compare two
+scenario baselines. The canonical `result.json` is deterministic across
+repeated runs. Its sibling `run.json` records timing and provenance.
+[Result formats, snapshot selectors, and exit codes](docs/model.md)
 
-[Core CI](.github/workflows/ci.yml) runs compiler, sanitizer, oracle and harness
-checks. [Linux acceptance](.github/workflows/linux-acceptance.yml) runs live FRR
-and memory validation. To check a fresh committed source tree and build, run
-`python3 tools/verify_checkout.py --out results/checkout-check`.
+## Development and validation
+
+From a checkout, run `python3 tools/run.py test` for the test suite or
+`python3 tools/run.py demo --out results/diamond-demo` to check all six
+snapshots and verify that two replays produce byte-identical results.
+
+Independent routing tests compare costs and complete next-hop sets against a
+Floyd–Warshall reference. Two recorded Linux runs also matched FRRouting across
+27 snapshots and 687 comparisons per run, covering OSPF, Zebra, and kernel
+forwarding. [Routing tests](evidence/routing/routing-validation.md) · [Linux validation results](evidence/linux/README.md)
+
+- [Scenario fixtures](examples/input/README.md) and [JSON schemas](schemas/) for writing inputs and consuming results
+- [FRRouting lab guide](docs/validation.md) and [local Linux setup](docs/local-linux-testing.md) for reproducing the comparisons
+- [Benchmark guide](docs/benchmarks.md) for workloads, timing, and memory measurements
+- [v0.1 acceptance checklist](docs/acceptance.md) and [evidence index](evidence/README.md) for recorded checks and their scope
