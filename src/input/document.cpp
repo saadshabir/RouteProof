@@ -78,7 +78,8 @@ bool looks_like_implicit_yaml_non_string(const std::string_view text) {
         ascii_iequals(text, "on") || ascii_iequals(text, "off")) {
         return true;
     }
-    if (is_decimal_integer_text(text)) {
+    const bool has_sign = text.starts_with('-') || text.starts_with('+');
+    if (is_unsigned_decimal_text(text.substr(has_sign ? 1U : 0U))) {
         return true;
     }
     if (text.size() > 2U && text[0] == '0' &&
@@ -399,14 +400,10 @@ private:
 
 }  // namespace
 
-bool is_decimal_integer_text(const std::string_view text) {
-    if (text.empty()) {
-        return false;
-    }
-    const std::size_t start = text.front() == '-' || text.front() == '+' ? 1U : 0U;
-    return start != text.size() &&
-           std::all_of(text.begin() + static_cast<std::ptrdiff_t>(start), text.end(),
-                       [](const char byte) { return byte >= '0' && byte <= '9'; });
+bool is_unsigned_decimal_text(const std::string_view text) {
+    return !text.empty() && std::ranges::all_of(text, [](const char byte) {
+        return byte >= '0' && byte <= '9';
+    });
 }
 
 std::string scalar_string(const Node node, const std::string& source, const std::string& field) {

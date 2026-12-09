@@ -28,7 +28,7 @@ namespace {
 using Json = nlohmann::json;
 using Node = detail::Node;
 using detail::scalar_string;
-using detail::is_decimal_integer_text;
+using detail::is_unsigned_decimal_text;
 using namespace routeproof::model;
 
 constexpr std::uint64_t kOspfInfinity = 0x00ffffffU;
@@ -103,7 +103,7 @@ std::uint64_t unsigned_integer(const Node& node, const std::string& source,
         fail(source, node, field_name + " must be an integer");
     }
     const std::string value = node.Scalar();
-    if (!is_decimal_integer_text(value) || value.front() == '-' || value.front() == '+') {
+    if (!is_unsigned_decimal_text(value)) {
         fail(source, node, field_name + " must be a nonnegative base-10 integer");
     }
     if (value.size() > 1U && value.front() == '0') {
@@ -168,10 +168,7 @@ IPv4Address parse_ipv4(const std::string& text, const Node& node,
             fail(source, node, field_name + " must be a canonical dotted-decimal IPv4 address");
         }
         const std::string_view octet{text.data() + start, end - start};
-        if ((octet.size() > 1U && octet.front() == '0') ||
-            !std::all_of(octet.begin(), octet.end(), [](const char digit) {
-                return digit >= '0' && digit <= '9';
-            })) {
+        if (!is_unsigned_decimal_text(octet) || (octet.size() > 1U && octet.front() == '0')) {
             fail(source, node, field_name + " must use canonical dotted-decimal IPv4 notation");
         }
         unsigned int value = 0U;
@@ -195,10 +192,7 @@ IPv4Prefix parse_prefix(const std::string& text, const Node& node,
     const std::string address_text = text.substr(0U, slash);
     const std::string length_text = text.substr(slash + 1U);
     const IPv4Address address = parse_ipv4(address_text, node, source, field_name);
-    if (length_text.empty() ||
-        !std::all_of(length_text.begin(), length_text.end(), [](const char digit) {
-            return digit >= '0' && digit <= '9';
-        }) || (length_text.size() > 1U && length_text.front() == '0')) {
+    if (!is_unsigned_decimal_text(length_text) || (length_text.size() > 1U && length_text.front() == '0')) {
         fail(source, node, field_name + " prefix length must be canonical decimal 1..32");
     }
     unsigned int length = 0U;

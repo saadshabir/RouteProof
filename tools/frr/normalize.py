@@ -22,10 +22,6 @@ def metric(value):
     return value
 
 
-def domain(mapping):
-    return set(mapping["prefixes"])
-
-
 def prefix_keys(raw, plane, mapping):
     require(isinstance(raw, dict), "FRR route output must be a default-VRF object")
     prefixes = []
@@ -76,7 +72,7 @@ def normalize_ospf(router, raw, mapping):
     for prefix in prefix_keys(raw, "ospf", mapping):
         value = raw[prefix]
         require(isinstance(value, dict), f"OSPF {prefix}: expected route object")
-        if prefix not in domain(mapping):
+        if prefix not in mapping["prefixes"]:
             # Router calculation rows are outside the destination domain;
             # only generated transit network routes are explicitly excluded.
             require(prefix in transit or value.get("routeType") in ("R", "R "),
@@ -104,7 +100,7 @@ def normalize_zebra(router, raw, mapping):
         values = raw[prefix]
         require(isinstance(values, list) and all(isinstance(v, dict) for v in values),
                 f"Zebra {prefix}: expected list of route objects")
-        if prefix not in domain(mapping):
+        if prefix not in mapping["prefixes"]:
             # Preserve/report unexpected OSPF destinations as infrastructure
             # failures, including unselected rows outside the generated pool.
             transit = {link["subnet"] for link in mapping["links"].values()}
@@ -164,7 +160,7 @@ def normalize_kernel(router, raw, mapping):
         # iproute2 prints host destinations without /32.
         if destination and destination != "default":
             destination = str(ipaddress.IPv4Network(destination))
-        if destination not in domain(mapping):
+        if destination not in mapping["prefixes"]:
             continue
         action = value.get("type", "unicast")
         table = value.get("table", "main")
@@ -240,10 +236,11 @@ def compare(snapshot, observed, mapping):
             expected = {r["prefix"]: r for r in expected_rows(snapshot, plane) if r["router"] == router}
             actual = {}
             for value in observation[plane]:
-                require(value["router"] == router and value["prefix"] in domain(mapping), "out-of-domain normalized row")
+                require(value["router"] == router and value["prefix"] in mapping["prefixes"],
+                        "out-of-domain normalized row")
                 require(value["prefix"] not in actual, "duplicate normalized row")
                 actual[value["prefix"]] = value
-            for prefix in sorted(domain(mapping)):
+            for prefix in sorted(mapping["prefixes"]):
                 slots += 1
                 want, got = expected.get(prefix), actual.get(prefix)
                 if want == got:

@@ -8,13 +8,12 @@ import os
 import platform
 import shutil
 import signal
-import statistics
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
-from compare_runs import measurement_build
+from compare_runs import dispersion, measurement_build, read as read_result, snapshot_counters
 from generate import ALGORITHM, VERSION, estimates, generate, integer, read_json
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -196,11 +195,6 @@ def validate_profile(profile):
     return profile
 
 
-def dispersion(values):
-    return {'median': statistics.median(values), 'min': min(values), 'max': max(values),
-            'median_absolute_deviation': statistics.median(abs(x - statistics.median(values)) for x in values)}
-
-
 def save_summary(out, manifest, cells):
     complete = [cell for cell in cells if cell['status'] == 'complete']
     summary = {'schema_version': 1, 'profile': manifest['profile']['name'], 'cells': cells,
@@ -336,23 +330,13 @@ def execute(profile, binary, out, allow_debug=False):
                     if result['status'] == 'incomplete':
                         raise RuntimeError('incomplete canonical result')
                     if mode == 'instrumented':
-                        metrics = json.loads((run_dir / 'output/sample.json').read_text())
+                        metrics = read_result(run_dir / 'output/sample.json')
                         sample['metrics'] = metrics
                         cell['scenario_sha256'] = metrics['scenario_sha256']
                         if repetition >= 0:
                             instrumented.append(metrics['core_processing_ns'])
                             if repetition == 0:
-                                snapshots = metrics['snapshots']
-                                cell['counters'] = {
-                                    'baseline_routes': snapshots[0]['route_entries'],
-                                    'baseline_next_hops': snapshots[0]['next_hop_references'],
-                                    'route_range': [min(x['route_entries'] for x in snapshots), max(x['route_entries'] for x in snapshots)],
-                                    'next_hop_range': [min(x['next_hop_references'] for x in snapshots), max(x['next_hop_references'] for x in snapshots)],
-                                    'applied_events': sum(x['applied'] for x in snapshots[1:]),
-                                    'noop_events': sum(not x['applied'] for x in snapshots[1:]),
-                                    'assertion_evaluations': sum(x['assertion_evaluations'] for x in snapshots),
-                                    'destination_analyses': sum(x['destination_analyses'] for x in snapshots)}
-                                cell['counters']['max_ecmp_width'] = max(x['max_ecmp_width'] for x in snapshots)
+                                cell['counters'] = snapshot_counters(metrics['snapshots'])
                     elif repetition >= 0:
                         cli_times.append(process['elapsed_ns'])
                         peaks.append(process['peak_rss_bytes'])
@@ -378,10 +362,6 @@ def execute(profile, binary, out, allow_debug=False):
         print(config['id'] + ': ' + cell['status'], flush=True)
     summary = save_summary(out, manifest, cells)
     return 0 if summary['status'] == 'complete' else 3
-
-
-def read_result(path):
-    return json.loads(path.read_text())
 
 
 def main():

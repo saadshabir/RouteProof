@@ -78,6 +78,11 @@ struct Scenario {
     std::vector<Prefix> prefixes;
     std::vector<Event> events;
     std::vector<ReachabilityAssertion> assertions;
+
+    [[nodiscard]] bool initially_operational(const Link& link) const noexcept {
+        return link.initially_admin_up && routers[link.a].initially_available &&
+               routers[link.b].initially_available;
+    }
 };
 
 [[nodiscard]] const char* event_type_name(EventType type) noexcept;

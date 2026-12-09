@@ -2,12 +2,6 @@
 #include <utility>
 
 namespace routeproof::engine {
-namespace {
-bool operational(const model::Scenario& scenario, const model::Link& link) {
-    return link.initially_admin_up && scenario.routers[link.a].initially_available &&
-           scenario.routers[link.b].initially_available;
-}
-}
 bool apply(spf::PhysicalState& state, const model::Event& event) {
     const bool up = event.type == model::EventType::link_up || event.type == model::EventType::router_up;
     auto& values = event.type == model::EventType::link_up || event.type == model::EventType::link_down
@@ -44,7 +38,7 @@ void replay(const model::Topology& topology, const Observer& observe,
 }
 std::size_t single_failure_count(const model::Topology& topology) {
     std::size_t count = 0;
-    for (const auto& link : topology.scenario.links) { count += operational(topology.scenario, link); }
+    for (const auto& link : topology.scenario.links) { count += topology.scenario.initially_operational(link); }
     for (const auto& router : topology.scenario.routers) { count += router.initially_available; }
     return count;
 }
@@ -67,7 +61,7 @@ void single_failures(const model::Topology& topology, const Observer& observe,
         observe(candidate);
     };
     for (model::LinkIndex link = 0; link < topology.scenario.links.size(); ++link) {
-        if (operational(topology.scenario, topology.scenario.links[link])) {
+        if (topology.scenario.initially_operational(topology.scenario.links[link])) {
             fail(model::EventType::link_down, link);
         }
     }
