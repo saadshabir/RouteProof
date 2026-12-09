@@ -30,6 +30,25 @@ def measurement_build(host):
     return release and 'sanitize' not in json.dumps(cache)
 
 
+def dispersion(values):
+    median = statistics.median(values)
+    return {'median': median, 'min': min(values), 'max': max(values),
+            'median_absolute_deviation': statistics.median(abs(x - median) for x in values)}
+
+
+def snapshot_counters(snapshots):
+    routes = [snapshot['route_entries'] for snapshot in snapshots]
+    hops = [snapshot['next_hop_references'] for snapshot in snapshots]
+    events = snapshots[1:]
+    applied = sum(snapshot['applied'] for snapshot in events)
+    return {'baseline_routes': routes[0], 'baseline_next_hops': hops[0],
+            'route_range': [min(routes), max(routes)], 'next_hop_range': [min(hops), max(hops)],
+            'applied_events': applied, 'noop_events': sum(not snapshot['applied'] for snapshot in events),
+            'assertion_evaluations': sum(snapshot['assertion_evaluations'] for snapshot in snapshots),
+            'destination_analyses': sum(snapshot['destination_analyses'] for snapshot in snapshots),
+            'max_ecmp_width': max(snapshot['max_ecmp_width'] for snapshot in snapshots)}
+
+
 def validate_run(root, cell_id):
     manifest = read(root / 'manifest.json')
     summary = read(root / 'summary.json')
@@ -76,17 +95,7 @@ def validate_run(root, cell_id):
             'available_routers': len(snapshot['available_routers']),
             'retained_snapshots': index,
             'max_ecmp_width': max((len(x['next_hops']) for x in snapshot['routes']), default=0)})
-    expected_counters = {
-        'baseline_routes': expected_snapshots[0]['route_entries'],
-        'baseline_next_hops': expected_snapshots[0]['next_hop_references'],
-        'route_range': [min(x['route_entries'] for x in expected_snapshots), max(x['route_entries'] for x in expected_snapshots)],
-        'next_hop_range': [min(x['next_hop_references'] for x in expected_snapshots), max(x['next_hop_references'] for x in expected_snapshots)],
-        'applied_events': sum(x['applied'] for x in expected_snapshots[1:]),
-        'noop_events': sum(not x['applied'] for x in expected_snapshots[1:]),
-        'assertion_evaluations': sum(x['assertion_evaluations'] for x in expected_snapshots),
-        'destination_analyses': sum(x['destination_analyses'] for x in expected_snapshots),
-        'max_ecmp_width': max(x['max_ecmp_width'] for x in expected_snapshots)}
-    if cell['counters'] != expected_counters:
+    if cell['counters'] != snapshot_counters(expected_snapshots):
         raise ValueError('counters do not trace to canonical snapshots')
     hashes = set()
     for category, count in [('samples', profile['repetitions']), ('warmups', profile['warmups'])]:
@@ -149,10 +158,7 @@ def validate_run(root, cell_id):
                         ('instrumented_simulation_ns', [x['simulation_ns'] for x in cell['samples'] if x['mode'] == 'instrumented']),
                         ('cli_simulation_ns', [x['simulation_ns'] for x in cell['samples'] if x['mode'] == 'cli']),
                         ('peak_rss_bytes', [x['process']['peak_rss_bytes'] for x in cell['samples'] if x['mode'] == 'cli'])]:
-        median = statistics.median(values)
-        expected = {'median': median, 'min': min(values), 'max': max(values),
-                    'median_absolute_deviation': statistics.median(abs(x - median) for x in values)}
-        if cell[key] != expected:
+        if cell[key] != dispersion(values):
             raise ValueError('aggregate does not trace to raw samples: ' + key)
     ratio = cell['instrumented_simulation_ns']['median'] / cell['cli_simulation_ns']['median']
     if cell['instrumentation_median_ratio'] != ratio:

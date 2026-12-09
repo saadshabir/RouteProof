@@ -78,12 +78,10 @@ int status_code(const std::string& status) {
     if (status == "incomplete") { return 3; }
     throw input::InputError("invalid result status");
 }
-Json resilience_plan(const model::Topology& topology) {
-    const auto& scenario = topology.scenario;
+Json resilience_plan(const model::Scenario& scenario, std::size_t requested_cases) {
     Json excluded = Json::array();
     for (const auto& link : scenario.links) {
-        if (!link.initially_admin_up || !scenario.routers[link.a].initially_available ||
-            !scenario.routers[link.b].initially_available) {
+        if (!scenario.initially_operational(link)) {
             excluded.push_back(Json{{"kind", "link"}, {"target", link.id},
                 {"reason", !link.initially_admin_up ? "already_down" : "endpoint_unavailable"}});
         }
@@ -94,7 +92,7 @@ Json resilience_plan(const model::Topology& topology) {
         }
     }
     return Json{{"redundancy_definition", "ecmp_first_hops"},
-        {"requested_cases", engine::single_failure_count(topology)}, {"completed_cases", 0},
+        {"requested_cases", requested_cases}, {"completed_cases", 0},
         {"authored_events_ignored", scenario.events.size()}, {"excluded_components", std::move(excluded)},
         {"baseline_failed_requirements", Json::array()}, {"cases", Json::array()}};
 }
@@ -152,7 +150,7 @@ SimulationOutput simulate_impl(const input::LoadedScenario& loaded, const Simula
     const auto count = single_failures ? engine::single_failure_count(loaded.topology) : loaded.topology.scenario.events.size();
     if (single_failures) {
         result["analysis_mode"] = "n-1";
-        result["resilience"] = resilience_plan(loaded.topology);
+        result["resilience"] = resilience_plan(loaded.topology.scenario, count);
         summary.analysis_mode = "n-1";
         summary.requested_cases = count;
     }
@@ -243,14 +241,12 @@ SimulationOutput simulate_impl(const input::LoadedScenario& loaded, const Simula
                 }
                 Json record{{"assertion_id", assertion.id}, {"snapshot_id", id}, {"snapshot_sha256", snapshot_hash},
                     {"status", "pass"}, {"findings", Json::array()}};
+                std::string_view scope = "none";
                 if (finding) {
-                    record["status"] = finding->kind == "incomplete" ? "incomplete" : "fail";
+                    const char* outcome = finding->kind == "incomplete" ? "incomplete" : "fail";
+                    record["status"] = outcome;
                     record["findings"].push_back(finding_json(loaded, snapshot, snapshot_hash, assertion, *finding));
-                    if (status != "incomplete") { status = record.at("status").get<std::string>(); }
-                }
-                if (single_failures) {
-                    std::string scope = "none";
-                    if (finding) {
+                    if (single_failures) {
                         if (!snapshot.event) {
                             scope = "baseline";
                             baseline_failed_requirements.push_back(assertion.id);
@@ -263,24 +259,18 @@ SimulationOutput simulate_impl(const input::LoadedScenario& loaded, const Simula
                         } else { scope = baseline_failures.contains(assertion.id) ? "baseline" : "network"; }
                         record["findings"][0]["reproduction_argv"][1] = "n-1";
                     }
-                    record["failure_scope"] = scope;
+                    // Expected endpoint outages do not affect the sweep outcome.
+                    if (scope != "source_outage" && scope != "destination_outage" && status != "incomplete") {
+                        status = outcome;
+                    }
                 }
+                if (single_failures) { record["failure_scope"] = scope; }
                 charge(bytes, record.dump().size() + 128 + record.at("findings").size() * 128,
                        limits.max_output_bytes, "canonical output byte budget exceeded");
                 assertions.push_back(std::move(record));
             }
             Json failure_case;
             if (single_failures) {
-                // Endpoint shutdown is expected in a router sweep. Only the
-                // baseline and failures with surviving endpoints affect status.
-                status = "pass";
-                for (const auto& record : assertions) {
-                    const bool endpoint = record.at("failure_scope") == "source_outage" ||
-                                          record.at("failure_scope") == "destination_outage";
-                    if (!endpoint && status_code(record.at("status").get<std::string>()) > status_code(status)) {
-                        status = record.at("status").get<std::string>();
-                    }
-                }
                 if (snapshot.event) {
                     failure_case = resilience_case(loaded.topology, *baseline_tables, snapshot, assertions, id);
                     charge(bytes, failure_case.dump().size() + 128, limits.max_output_bytes,

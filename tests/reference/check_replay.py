@@ -26,6 +26,29 @@ def digest(value):
     return hashlib.sha256(canonical(value)).hexdigest()
 
 
+def result_without_hashes(result):
+    projection = copy.deepcopy(result)
+    projection.pop('canonical_sha256')
+    for record in projection['assertions']:
+        for finding in record['findings']:
+            finding.pop('result_sha256')
+    return projection
+
+
+def add_result_hashes(result):
+    result['canonical_sha256'] = digest(result)
+    for record in result['assertions']:
+        for finding in record['findings']:
+            finding['result_sha256'] = result['canonical_sha256']
+
+
+def verify_hashes(result, normalized):
+    assert result['scenario_sha256'] == digest(normalized)
+    assert result['events_sha256'] == digest(normalized['events'])
+    assert result['assertions_sha256'] == digest(normalized['assertions'])
+    assert result['canonical_sha256'] == digest(result_without_hashes(result))
+
+
 def component(case, start):
     up = {r['id'] for r in case['routers'] if r.get('initial_state', 'up') == 'up'}
     adjacent = {r: [] for r in up}
@@ -101,15 +124,7 @@ def validate_finding(finding, assertion, state, snapshot, rows, result, command=
 def verify(result, normalized):
     assert result['schema_version'] == 1 and result['model'] == 'ospf_spf_v1'
     assert result['scenario_name'] == normalized['name']
-    assert result['scenario_sha256'] == digest(normalized)
-    assert result['events_sha256'] == digest(normalized['events'])
-    assert result['assertions_sha256'] == digest(normalized['assertions'])
-    projection = copy.deepcopy(result)
-    projection.pop('canonical_sha256')
-    for record in projection['assertions']:
-        for finding in record['findings']:
-            finding.pop('result_sha256')
-    assert result['canonical_sha256'] == digest(projection)
+    verify_hashes(result, normalized)
     state = copy.deepcopy(normalized)
     events = sorted(normalized['events'], key=lambda e: e['seq'])
     assert len(result['snapshots']) == len(events)+1 and len(result['events']) == len(events)
@@ -195,15 +210,8 @@ def trace_cases(binary):
 def check_explain_regressions(binary, original, directory):
     """Valid digests must not hide contradictory outcomes or missing coverage."""
     def explain(value):
-        result = copy.deepcopy(value)
-        result.pop('canonical_sha256')
-        for record in result['assertions']:
-            for finding in record['findings']:
-                finding.pop('result_sha256')
-        result['canonical_sha256'] = digest(result)
-        for record in result['assertions']:
-            for finding in record['findings']:
-                finding['result_sha256'] = result['canonical_sha256']
+        result = result_without_hashes(value)
+        add_result_hashes(result)
         path = directory/'rehash-result.json'
         path.write_bytes(canonical(result))
         return subprocess.run([binary, 'explain', str(path), '--assertion', 'a-to-d'],

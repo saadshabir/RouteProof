@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-from check_replay import canonical, digest, validate_finding
+from check_replay import add_result_hashes, canonical, digest, result_without_hashes, validate_finding, verify_hashes
 from check_routing import cases, oracle, permuted, scenario
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -17,15 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def verify(result, normalized):
     assert result['analysis_mode'] == 'n-1'
-    assert result['scenario_sha256'] == digest(normalized)
-    assert result['events_sha256'] == digest(normalized['events'])
-    assert result['assertions_sha256'] == digest(normalized['assertions'])
-    projection = copy.deepcopy(result)
-    projection.pop('canonical_sha256')
-    for record in projection['assertions']:
-        for finding in record['findings']:
-            finding.pop('result_sha256')
-    assert result['canonical_sha256'] == digest(projection)
+    verify_hashes(result, normalized)
     up = {r['id'] for r in normalized['routers'] if r['initial_state'] == 'up'}
     plan, excluded = [], []
     for link in normalized['links']:
@@ -151,16 +143,9 @@ def check_explain_rejections(binary, original, directory):
                       lambda r: mislabel_endpoint(r, endpoint_index, 'baseline'),
                       lambda r: r['resilience']['baseline_failed_requirements'].append(original['assertions'][0]['assertion_id'])])
     for mutate in mutations:
-        result = copy.deepcopy(original)
-        result.pop('canonical_sha256')
-        for record in result['assertions']:
-            for finding in record['findings']:
-                finding.pop('result_sha256')
+        result = result_without_hashes(original)
         mutate(result)
-        result['canonical_sha256'] = digest(result)
-        for record in result['assertions']:
-            for finding in record['findings']:
-                finding['result_sha256'] = result['canonical_sha256']
+        add_result_hashes(result)
         path = directory / 'bad-result.json'
         path.write_bytes(canonical(result))
         process = subprocess.run([binary, 'explain', str(path), '--assertion', original['assertions'][0]['assertion_id']],

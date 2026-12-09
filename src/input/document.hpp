@@ -69,6 +69,6 @@ struct Document {
                           const std::string& message);
 [[nodiscard]] std::string scalar_string(Node node, const std::string& source,
                                         const std::string& field);
-[[nodiscard]] bool is_decimal_integer_text(std::string_view text);
+[[nodiscard]] bool is_unsigned_decimal_text(std::string_view text);
 
 }  // namespace routeproof::input::detail

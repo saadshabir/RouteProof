@@ -65,13 +65,9 @@ std::string escape_output(const std::string_view text) {
             escaped += "\\r";
         } else if (byte == '\t') {
             escaped += "\\t";
-        } else if (byte < 0x20U || byte == 0x7fU) {
-            escaped += "\\x";
-            escaped += hex[byte >> 4U];
-            escaped += hex[byte & 0x0fU];
-        } else if (byte >= 0x80U) {
-            const auto width = routeproof::detail::utf8_width(text.substr(index));
-            if (width == 0) {
+        } else {
+            const auto width = byte < 0x80U ? 1U : routeproof::detail::utf8_width(text.substr(index));
+            if (width == 0 || byte < 0x20U || byte == 0x7fU) {
                 escaped += "\\x";
                 escaped += hex[byte >> 4U];
                 escaped += hex[byte & 0x0fU];
@@ -84,8 +80,6 @@ std::string escape_output(const std::string_view text) {
                 escaped.append(text.substr(index, width));
                 index += width - 1U;
             }
-        } else {
-            escaped += text[index];
         }
     }
     return escaped;
