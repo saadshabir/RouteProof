@@ -37,22 +37,41 @@ void compute_distances(const model::Topology& topology, const PhysicalState& sta
         start >= count) {
         throw std::invalid_argument("SPF state dimensions/source do not match topology");
     }
-    scratch.distances.assign(count, infinity);
+    const bool sparse_reset = scratch.previous_router_count == count && scratch.distances.size() == count &&
+                              !scratch.order.empty() && scratch.order.size() < count / 4;
+    if constexpr (!reverse) {
+        // A reverse traversal replaces order while preserving the last forward hops.
+        if (sparse_reset && scratch.first_hops_match_order && scratch.first_hops.size() == count) {
+            for (const auto router : scratch.order) { scratch.first_hops[router].clear(); }
+        } else {
+            scratch.first_hops.resize(count);
+            for (auto& hops : scratch.first_hops) { hops.clear(); }
+        }
+    }
+    if (sparse_reset) {
+        // Only settled or queued routers can have finite distances. Between
+        // runs, leave the rest of a disconnected topology untouched.
+        for (const auto router : scratch.order) { scratch.distances[router] = infinity; }
+        for (const auto& entry : scratch.queue) { scratch.distances[entry.second] = infinity; }
+    } else {
+        scratch.distances.assign(count, infinity);
+    }
     scratch.order.clear();
     scratch.queue.clear();
+    scratch.previous_router_count = count;
+    scratch.first_hops_match_order = !reverse;
     if (!state.available_routers[start]) { return; }
     // Keep heap storage with the other per-source scratch buffers.
     auto& queue = scratch.queue;
-    scratch.distances[start] = 0;
     queue.emplace_back(0, start);
+    scratch.distances[start] = 0;
     while (!queue.empty()) {
+        const auto [distance, router] = queue.front();
+        const bool settled = distance == scratch.distances[router];
+        if (settled) { scratch.order.push_back(router); }
         std::pop_heap(queue.begin(), queue.end(), std::greater<>{});
-        const auto [distance, router] = queue.back();
         queue.pop_back();
-        if (distance != scratch.distances[router]) {
-            continue;
-        }
-        scratch.order.push_back(router);
+        if (!settled) { continue; }
         for (const auto& arc : topology.adjacency[router]) {
             if (!usable(state, arc)) {
                 continue;
@@ -64,8 +83,8 @@ void compute_distances(const model::Topology& topology, const PhysicalState& sta
             }
             const auto candidate = checked_add(distance, cost);
             if (candidate < scratch.distances[arc.neighbor]) {
-                scratch.distances[arc.neighbor] = candidate;
                 queue.emplace_back(candidate, arc.neighbor);
+                scratch.distances[arc.neighbor] = candidate;
                 std::push_heap(queue.begin(), queue.end(), std::greater<>{});
             }
         }
@@ -82,8 +101,6 @@ void compute(const model::Topology& topology, const PhysicalState& state,
              const model::RouterIndex source, Workspace& scratch,
              const std::size_t max_scratch_next_hops) {
     compute_distances<false>(topology, state, source, scratch);
-    scratch.first_hops.resize(scratch.distances.size());
-    for (auto& hops : scratch.first_hops) { hops.clear(); }
     // Dijkstra's settled order is increasing distance. Positive costs ensure
     // every predecessor is complete before its DAG successors are visited.
     const auto less = [&](const NextHop& left, const NextHop& right) {

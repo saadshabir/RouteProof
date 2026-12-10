@@ -36,6 +36,9 @@ struct Workspace {
     std::vector<NextHopSet> first_hops;
     std::vector<model::RouterIndex> order;
     std::vector<std::pair<Distance, model::RouterIndex>> queue;
+    // Sparse resets may use order only after SPF initialized these buffers.
+    std::size_t previous_router_count{};
+    bool first_hops_match_order{};
 };
 
 // Requires the validated, positive-cost topology produced by the input module.
@@ -43,7 +46,7 @@ void compute(const model::Topology& topology, const PhysicalState& state,
              model::RouterIndex source, Workspace& workspace,
              std::size_t max_scratch_next_hops = 4'000'000U);
 // Traverse incoming costs to compute each available router's distance to the
-// origin. Only distances, settled order, and heap storage are used.
+// origin. Previously computed first hops are preserved.
 void compute_to_origin(const model::Topology& topology, const PhysicalState& state,
                        model::RouterIndex origin, Workspace& workspace);
 [[nodiscard]] Distance checked_add(Distance left, Distance right);

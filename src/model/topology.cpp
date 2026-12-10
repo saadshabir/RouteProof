@@ -1,16 +1,22 @@
 #include "routeproof/model/topology.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <tuple>
 #include <utility>
 
 namespace routeproof::model {
 
 std::string IPv4Address::to_string() const {
-    return std::to_string((value >> 24U) & 0xffU) + "." +
-           std::to_string((value >> 16U) & 0xffU) + "." +
-           std::to_string((value >> 8U) & 0xffU) + "." +
-           std::to_string(value & 0xffU);
+    char text[sizeof("255.255.255.255") - 1];
+    const auto end = text + sizeof(text);
+    auto next = text;
+    for (unsigned shift = 24; shift > 0; shift -= 8) {
+        next = std::to_chars(next, end, (value >> shift) & 0xffU).ptr;
+        *next++ = '.';
+    }
+    next = std::to_chars(next, end, value & 0xffU).ptr;
+    return {text, next};
 }
 
 bool IPv4Prefix::contains(const IPv4Address address) const noexcept {
@@ -50,11 +56,12 @@ Topology build_topology(Scenario scenario) {
     topology.prefixes_by_origin.resize(topology.scenario.routers.size());
 
     for (RouterIndex index = 0; index < topology.scenario.routers.size(); ++index) {
-        topology.router_index_by_id.emplace(topology.scenario.routers[index].id, index);
+        topology.router_index_by_id.emplace_hint(topology.router_index_by_id.end(),
+                                                  topology.scenario.routers[index].id, index);
     }
     for (LinkIndex index = 0; index < topology.scenario.links.size(); ++index) {
         const Link& link = topology.scenario.links[index];
-        topology.link_index_by_id.emplace(link.id, index);
+        topology.link_index_by_id.emplace_hint(topology.link_index_by_id.end(), link.id, index);
 
         topology.adjacency[link.a].push_back(
             DirectedArc{link.b, index, link.interface_a, link.cost_ab});

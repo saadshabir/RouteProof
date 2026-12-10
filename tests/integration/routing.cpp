@@ -15,6 +15,33 @@ void rejects(Function function, const char* message) {
     try { function(); } catch (const Exception&) { return; }
     throw std::runtime_error(message);
 }
+void check_mixed_spf_workspace() {
+    using namespace routeproof;
+    model::Scenario scenario;
+    for (unsigned i = 0; i < 16; ++i) {
+        scenario.routers.push_back({"r" + std::to_string(i), i + 1, true});
+    }
+    scenario.links.push_back({"l", 0, 1, 2, 3, true, "l@r0", "l@r1"});
+    scenario.prefixes.push_back({{{0x0a000000U}, 24}, 1, 1});
+    const auto topology = model::build_topology(std::move(scenario));
+    const auto state = spf::initial_state(topology);
+    spf::Workspace workspace;
+    workspace.distances.resize(topology.scenario.routers.size());
+    spf::compute(topology, state, 0, workspace);
+    require(workspace.distances[1] == 2 && workspace.distances[2] == spf::infinity &&
+            workspace.first_hops[1].size() == 1, "pre-sized SPF buffers changed reachability");
+
+    const auto forward_hops = workspace.first_hops;
+    spf::compute_to_origin(topology, state, 0, workspace);
+    require(workspace.distances[1] == 3 && workspace.first_hops == forward_hops,
+            "reverse SPF must preserve forward first hops");
+    spf::compute_to_origin(topology, state, 2, workspace);
+    require(workspace.distances[1] == spf::infinity && workspace.first_hops == forward_hops,
+            "disjoint reverse SPF retained distances or changed forward first hops");
+    spf::compute(topology, state, 2, workspace, 0);
+    require(std::ranges::all_of(workspace.first_hops, [](const auto& hops) { return hops.empty(); }),
+            "forward SPF retained first hops across reverse traversals");
+}
 void check_unavailable_sources() {
     // This valid topology stays cheap only if unavailable sources are skipped.
     // CTest's timeout catches quadratic work without a host-specific timing assertion.
@@ -168,6 +195,7 @@ int main(int argc, char** argv) {
         }
         rejects<std::logic_error>([&]{ routeproof::forwarding::validate(topology, state, corrupt); },
             "rank invariant accepted corruption");
+        check_mixed_spf_workspace();
         check_unavailable_sources();
         std::cout << "PASS routing contract: shared sets, lookup, connected cost, removal/restoration, resource boundaries, rank/overflow checks, 100000 unavailable sources and state dimensions\n";
         return 0;
