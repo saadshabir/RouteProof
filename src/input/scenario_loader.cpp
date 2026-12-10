@@ -1,9 +1,9 @@
 #include "routeproof/input/scenario_loader.hpp"
 #include "document.hpp"
+#include "sha256.hpp"
 #include "utf8.hpp"
 
 #include <nlohmann/json.hpp>
-#include <picosha2.h>
 
 #include <algorithm>
 #include <array>
@@ -75,7 +75,7 @@ void check_fields(const Node& node, const std::string& source,
                   const std::initializer_list<std::string_view> optional = {}) {
     require_map(node, source, path);
     for (const auto& entry : node.members()) {
-        const std::string key = entry.first.Scalar();
+        const auto& key = entry.first.Scalar();
         if (std::ranges::find(required, key) == required.end() &&
             std::ranges::find(optional, key) == optional.end()) {
             fail(source, entry.first, path + " contains unsupported field '" + key + "'");
@@ -96,13 +96,13 @@ std::uint64_t unsigned_integer(const Node& node, const std::string& source,
     if (!node.IsScalar()) {
         fail(source, node, field_name + " must be an integer scalar");
     }
-    const std::string tag = node.Tag();
+    const auto& tag = node.Tag();
     constexpr std::string_view integer_tag = "tag:yaml.org,2002:int";
     if (tag == "!" ||
         (tag.rfind("tag:yaml.org,2002:", 0U) == 0U && tag != integer_tag)) {
         fail(source, node, field_name + " must be an integer");
     }
-    const std::string value = node.Scalar();
+    const auto& value = node.Scalar();
     if (!is_unsigned_decimal_text(value)) {
         fail(source, node, field_name + " must be a nonnegative base-10 integer");
     }
@@ -229,6 +229,7 @@ bool read_initial_state(const Node& node, const std::string& source,
 
 Json normalized_representation(const Scenario& scenario) {
     Json routers = Json::array();
+    routers.get_ref<Json::array_t&>().reserve(scenario.routers.size());
     for (const Router& router : scenario.routers) {
         routers.push_back(Json{{"id", router.id},
                                {"initial_state", router.initially_available ? "up" : "down"},
@@ -246,6 +247,7 @@ Json normalized_representation(const Scenario& scenario) {
     }
 
     Json prefixes = Json::array();
+    prefixes.get_ref<Json::array_t&>().reserve(scenario.prefixes.size());
     for (const Prefix& prefix : scenario.prefixes) {
         prefixes.push_back(Json{{"origin", scenario.routers[prefix.origin].id},
                                 {"prefix", prefix.network.to_string()},
@@ -321,6 +323,7 @@ Scenario parse_document(const Node& root, const std::string& source) {
     if (routers_node.sequence_size() == 0U) {
         fail(source, routers_node, "routers must contain at least one router");
     }
+    scenario.routers.reserve(routers_node.sequence_size());
     for (std::size_t index = 0U; index < routers_node.sequence_size(); ++index) {
         const Node item = routers_node[index];
         const std::string path = "routers[" + std::to_string(index) + "]";
@@ -332,10 +335,12 @@ Scenario parse_document(const Node& root, const std::string& source) {
             scalar_string(router_id_node, source, path + ".router_id");
         const std::uint32_t router_id =
             parse_ipv4(router_id_text, router_id_node, source, path + ".router_id").value;
-        if (!router_by_id.emplace(id, scenario.routers.size()).second) {
+        router_by_id.emplace_hint(router_by_id.end(), id, index);
+        if (router_by_id.size() != index + 1) {
             fail(source, id_node, "duplicate router id '" + id + "'");
         }
-        if (!router_ids.insert(router_id).second) {
+        router_ids.emplace_hint(router_ids.end(), router_id);
+        if (router_ids.size() != index + 1) {
             fail(source, router_id_node, "duplicate numeric OSPF router_id '" +
                                            router_id_text + "'");
         }
@@ -344,14 +349,16 @@ Scenario parse_document(const Node& root, const std::string& source) {
                    read_initial_state(item["initial_state"], source,
                                       path + ".initial_state")});
     }
-    std::ranges::sort(scenario.routers, {}, &Router::id);
-    for (RouterIndex index = 0U; index < scenario.routers.size(); ++index) {
-        router_by_id.at(scenario.routers[index].id) = index;
+    if (!std::ranges::is_sorted(scenario.routers, {}, &Router::id)) {
+        std::ranges::sort(scenario.routers, {}, &Router::id);
     }
+    RouterIndex router_index = 0;
+    for (auto& entry : router_by_id) { entry.second = router_index++; }
 
     IndexById link_by_id;
     const Node links_node = root["links"];
     require_sequence(links_node, source, "links");
+    scenario.links.reserve(links_node.sequence_size());
     for (std::size_t index = 0U; index < links_node.sequence_size(); ++index) {
         const Node item = links_node[index];
         const std::string path = "links[" + std::to_string(index) + "]";
@@ -388,15 +395,15 @@ Scenario parse_document(const Node& root, const std::string& source) {
         scenario.links.push_back(std::move(link));
     }
     std::ranges::sort(scenario.links, {}, &Link::id);
-    for (LinkIndex index = 0U; index < scenario.links.size(); ++index) {
-        link_by_id.at(scenario.links[index].id) = index;
-    }
+    LinkIndex link_index = 0;
+    for (auto& entry : link_by_id) { entry.second = link_index++; }
 
     const Node prefixes_node = root["prefixes"];
     require_sequence(prefixes_node, source, "prefixes");
     if (prefixes_node.sequence_size() == 0U) {
         fail(source, prefixes_node, "prefixes must contain at least one prefix");
     }
+    scenario.prefixes.reserve(prefixes_node.sequence_size());
     for (std::size_t index = 0U; index < prefixes_node.sequence_size(); ++index) {
         const Node item = prefixes_node[index];
         const std::string path = "prefixes[" + std::to_string(index) + "]";
@@ -603,16 +610,21 @@ LoadedScenario parse_scenario(const std::string_view text, std::string source,
         throw InputError(source, 0U, 0U,
                          "input exceeds the byte limit of " + std::to_string(maximum_bytes));
     }
-    const detail::Document document = detail::read_document(text, source, limits);
-    if (!document.root.IsDefined() || document.root.IsNull()) {
-        throw InputError(source, 0U, 0U, "scenario document is empty");
+    Scenario scenario;
+    {
+        const detail::Document document = detail::read_document(text, source, limits);
+        if (!document.root.IsDefined() || document.root.IsNull()) {
+            throw InputError(source, 0U, 0U, "scenario document is empty");
+        }
+        scenario = parse_document(document.root, source);
     }
-    Scenario scenario = parse_document(document.root, source);
     const Json normalized = normalized_representation(scenario);
-    const std::string normalized_json = normalized.dump(-1, ' ', false);
-    const std::string hash = picosha2::hash256_hex_string(normalized_json);
+    auto normalized_json = normalized.dump();
+    const std::string hash = routeproof::detail::sha256_hex({normalized_json});
     Topology topology = build_topology(std::move(scenario));
-    return LoadedScenario{std::move(topology), normalized_json, hash};
+    return LoadedScenario{std::move(topology), std::move(normalized_json), hash,
+        routeproof::detail::sha256_hex({normalized.at("events").dump()}),
+        routeproof::detail::sha256_hex({normalized.at("assertions").dump()}), hash};
 }
 
 }  // namespace routeproof::input

@@ -84,6 +84,8 @@ def main() -> int:
         print("PASS escaped summary and diagnostics, including untrusted source paths")
 
         reject(write("duplicate.json", '{\n"name": 1,\n"n\\u0061me": 2\n}'), b"duplicate mapping key")
+        promoted_duplicate = json.dumps(BASE)[:-1] + ', "extra": [], "n\\u0061me": "duplicate"}'
+        reject(write("promoted-duplicate.json", promoted_duplicate), b"duplicate mapping key")
         nested_duplicate = json.dumps(BASE).replace('"id": "r1"', '"id": "r1", "i\\u0064": "r2"')
         reject(write("nested-duplicate.json", nested_duplicate), b"duplicate mapping key")
         reject(write("surrogate.json", json.dumps(BASE).replace('"review"', '"\\ud800"')), b"invalid JSON")

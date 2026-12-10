@@ -169,8 +169,23 @@ private:
     struct Frame {
         Node node;
         Node key;
-        std::set<std::string> keys;
+        std::set<std::string_view> keys;
         YAML::anchor_t anchor{};
+
+        bool register_key(std::string_view value) {
+            const auto& members = node.members();
+            // Scan small mappings without allocating a set. Promote larger
+            // mappings to a tree to keep duplicate checks bounded.
+            if (members.size() < 8) {
+                return std::ranges::none_of(members, [&](const auto& member) {
+                    return member.first.Scalar() == value;
+                });
+            }
+            if (keys.empty()) {
+                for (const auto& member : members) { keys.insert(member.first.Scalar()); }
+            }
+            return keys.insert(value).second;
+        }
     };
 
     void count_node(const YAML::Mark& mark) {
@@ -219,11 +234,11 @@ private:
             if (!node.IsScalar()) {
                 fail_at(source_, node.Mark(), "mapping keys must be scalar strings");
             }
-            const std::string key = scalar_string(node, source_, "mapping key");
-            if (frame.keys.size() >= limits_.max_collection_entries) {
+            const auto& key = scalar_string(node, source_, "mapping key");
+            if (parent.members.size() >= limits_.max_collection_entries) {
                 collection_limit(node);
             }
-            if (!frame.keys.insert(key).second) {
+            if (!frame.register_key(key)) {
                 fail_at(source_, node.Mark(), "duplicate mapping key '" + key + "'");
             }
             frame.key = node;
@@ -406,7 +421,7 @@ bool is_unsigned_decimal_text(const std::string_view text) {
     });
 }
 
-std::string scalar_string(const Node node, const std::string& source, const std::string& field) {
+const std::string& scalar_string(const Node node, const std::string& source, const std::string& field) {
     if (!node.IsScalar()) {
         fail_at(source, node.Mark(), field + " must be a string scalar");
     }

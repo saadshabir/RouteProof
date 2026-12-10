@@ -35,7 +35,9 @@ void detail::SnapshotWriter::prepare_route_cache() {
 
     router_order_.resize(routers_.size());
     std::iota(router_order_.begin(), router_order_.end(), model::RouterIndex{0});
-    std::ranges::sort(router_order_, {}, [&](auto index) -> const auto& { return scenario.routers[index].id; });
+    if (!std::ranges::is_sorted(scenario.routers, {}, &model::Router::id)) {
+        std::ranges::sort(router_order_, {}, [&](auto index) -> const auto& { return scenario.routers[index].id; });
+    }
 
     std::vector<std::string> prefix_text;
     prefix_text.reserve(scenario.prefixes.size());
@@ -66,13 +68,15 @@ Json detail::SnapshotWriter::fields(const spf::PhysicalState& state) const {
             {"routes", nullptr}};
 }
 
-std::string detail::SnapshotWriter::routes(const forwarding::Tables& tables) {
+void detail::SnapshotWriter::write_routes(std::string& output, const forwarding::Tables& tables) {
+    output.clear();
     if (std::ranges::all_of(tables.routers, [](const auto& entries) { return entries.empty(); })) {
-        return "[]";
+        output = "[]";
+        return;
     }
     if (router_order_.empty()) { prepare_route_cache(); }
     const auto& scenario = topology_.scenario;
-    std::string output = "[";
+    output += '[';
     std::vector<const forwarding::Route*> ordered;
     for (const auto source : router_order_) {
         ordered.clear();
@@ -116,20 +120,24 @@ std::string detail::SnapshotWriter::routes(const forwarding::Tables& tables) {
         }
     }
     output += ']';
-    return output;
 }
 
-void detail::append_with_array(std::string& output, const Json& document,
-                               std::string_view field, std::string_view array) {
+std::size_t detail::append_with_array(std::string& output, const Json& document,
+                                      std::string_view field, std::string_view array) {
+    std::size_t array_offset = 0;
     output += '{';
     for (auto member = document.begin(); member != document.end(); ++member) {
         if (member != document.begin()) { output += ','; }
         output += Json(member.key()).dump();
         output += ':';
-        if (member.key() == field) { output += array; }
+        if (member.key() == field) {
+            array_offset = output.size();
+            output += array;
+        }
         else { output += member.value().dump(); }
     }
     output += '}';
+    return array_offset;
 }
 
 std::string baseline_json(const input::LoadedScenario& loaded, const spf::PhysicalState& state,
@@ -145,7 +153,8 @@ std::string baseline_json(const input::LoadedScenario& loaded, const spf::Physic
     document.update(Json{{"schema_version", 1}, {"model", model_id}, {"kind", "baseline_routes"},
         {"scenario_sha256", loaded.scenario_sha256}, {"route_entries", tables.route_entries},
         {"next_hop_references", tables.next_hop_references}});
-    const auto routes = writer.routes(tables);
+    std::string routes;
+    writer.write_routes(routes, tables);
     std::string output;
     detail::append_with_array(output, document, "routes", routes);
     return output;

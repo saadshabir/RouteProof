@@ -12,7 +12,7 @@ class SnapshotWriter {
 public:
     explicit SnapshotWriter(const model::Topology& topology) : topology_(topology) {}
     [[nodiscard]] nlohmann::json fields(const spf::PhysicalState& state) const;
-    [[nodiscard]] std::string routes(const forwarding::Tables& tables);
+    void write_routes(std::string& output, const forwarding::Tables& tables);
 
 private:
     void prepare_route_cache();
@@ -25,7 +25,8 @@ private:
 
 // Serialize a canonical JSON object, substituting an already serialized array
 // for one existing member. All other fields use the normal JSON encoder.
-void append_with_array(std::string& output, const nlohmann::json& document,
-                       std::string_view field, std::string_view array);
+// Return the position at which the array was inserted.
+std::size_t append_with_array(std::string& output, const nlohmann::json& document,
+                             std::string_view field, std::string_view array);
 [[nodiscard]] nlohmann::json hop_json(const model::Topology& topology, const spf::NextHop& hop);
 }

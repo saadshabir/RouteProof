@@ -206,9 +206,20 @@ int main(int argc, char** argv) {
                     sample.find("\"status\":\"" + std::string(status) + "\"") != std::string::npos,
                     "sample manifest disagrees with summary");
         };
-        check_summary(loaded, output::simulate(loaded), 6, 5, 0, "fail");
+        const auto replayed = output::simulate(loaded);
+        check_summary(loaded, replayed, 6, 5, 0, "fail");
+        const input::LoadedScenario without_cached_hashes{loaded.topology, loaded.normalized_json, loaded.scenario_sha256};
+        require(output::simulate(without_cached_hashes).json == replayed.json,
+                "precomputed input digests changed canonical output");
         const auto passing = input::load_scenario(std::filesystem::path(argv[1]).parent_path() / "routing/single-router.json");
-        check_summary(passing, output::simulate(passing), 1, 0, 0, "pass");
+        const auto passing_result = output::simulate(passing);
+        check_summary(passing, passing_result, 1, 0, 0, "pass");
+        auto edited = loaded;
+        edited.topology = passing.topology;
+        edited.normalized_json = passing.normalized_json;
+        edited.scenario_sha256 = passing.scenario_sha256;
+        require(output::simulate(edited).json == passing_result.json,
+                "edited scenario retained the previous event or assertion digest");
         auto limits = output::SimulationLimits{};
         limits.max_snapshots = 0;
         const auto incomplete = output::simulate(loaded, limits);

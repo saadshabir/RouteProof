@@ -100,6 +100,15 @@ def cases():
             sparse['name'] += '-sparse-origins'
             sparse['prefixes'] = sparse['prefixes'][::2]
             yield sparse
+    fragmented = scenario('fragmented', 16, [
+        (0, 4, 2, 3), (0, 4, 2, 1), (4, 7, 3, 2), (1, 5, 4, 1), (8, 10, 1, 1)
+    ], down_links=(4,))
+    # Reuse SPF workspace across small, disjoint components in both traversal modes.
+    yield fragmented
+    sparse = copy.deepcopy(fragmented)
+    sparse['name'] += '-sparse-origins'
+    sparse['prefixes'] = [fragmented['prefixes'][i] for i in (0, 4, 5, 8)]
+    yield sparse
     generator = LCG(0x52504632)
     for i in range(80):
         count = 1 + generator.take(8)

@@ -38,6 +38,10 @@ struct LoadedScenario {
     model::Topology topology;
     std::string normalized_json;
     std::string scenario_sha256;
+    // Cached array digests and the hash of the normalized JSON they came from.
+    std::string events_sha256{};
+    std::string assertions_sha256{};
+    std::string digest_source_sha256{};
 };
 
 [[nodiscard]] LoadedScenario load_scenario(const std::filesystem::path& path,

@@ -139,18 +139,32 @@ Tables compute(const model::Topology& topology, const spf::PhysicalState& state,
             continue;
         }
         spf::compute(topology, state, source, scratch, limits.max_scratch_next_hops);
-        shared.assign(tables.routers.size(), nullptr);
-        for (model::PrefixIndex index = 0; index < topology.scenario.prefixes.size(); ++index) {
+        shared.resize(tables.routers.size());
+        std::size_t reachable_prefixes = 0;
+        for (const auto origin : scratch.order) {
+            shared[origin].reset();
+            reachable_prefixes += topology.prefixes_by_origin[origin].size();
+        }
+        const auto append = [&](model::PrefixIndex index) {
             const auto& prefix = topology.scenario.prefixes[index];
             const auto distance = scratch.distances[prefix.origin];
-            if (distance == spf::infinity) {
-                continue;
-            }
+            if (distance == spf::infinity) { return; }
             auto& hops = shared[prefix.origin];
             if (source == prefix.origin) { hops = empty; }
             const auto& first_hops = scratch.first_hops[prefix.origin];
             check_route_budget(tables, limits, 1, first_hops.size());
             append_route(tables, source, index, prefix, distance, first_hops, hops);
+        };
+        if (reachable_prefixes >= topology.scenario.prefixes.size() - reachable_prefixes) {
+            // Dense tables can be built in prefix order without sorting.
+            for (model::PrefixIndex index = 0; index < topology.scenario.prefixes.size(); ++index) { append(index); }
+        } else {
+            // SPF gives us the reachable origins. Visit only their prefixes,
+            // then restore the prefix-index order required by lookup().
+            for (const auto origin : scratch.order) {
+                for (const auto index : topology.prefixes_by_origin[origin]) { append(index); }
+            }
+            std::ranges::sort(tables.routers[source], {}, &Route::prefix);
         }
     }
     validate(topology, state, tables);

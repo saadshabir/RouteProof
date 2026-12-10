@@ -1,12 +1,12 @@
 #include "routeproof/output/simulation.hpp"
 #include "baseline_document.hpp"
 #include "result_document.hpp"
+#include "sha256.hpp"
 #include "routeproof/engine/replay.hpp"
 #include "routeproof/version.hpp"
 #include "routeproof/bench/measurement.hpp"
 #include <chrono>
 #include <nlohmann/json.hpp>
-#include <picosha2.h>
 #include <fstream>
 #include <algorithm>
 #include <map>
@@ -18,7 +18,15 @@
 namespace routeproof::output {
 namespace {
 using Json = nlohmann::json;
-std::string digest(const Json& value) { return picosha2::hash256_hex_string(value.dump()); }
+using routeproof::detail::sha256_hex;
+std::string digest(const Json& value) { return sha256_hex({value.dump()}); }
+std::string digest_with_array(const Json& document, std::string_view field, std::string_view array,
+                              std::string& surrounding_fields) {
+    surrounding_fields.clear();
+    const auto offset = detail::append_with_array(surrounding_fields, document, field, {});
+    const std::string_view fields = surrounding_fields;
+    return sha256_hex({fields.substr(0, offset), array, fields.substr(offset)});
+}
 // Result files are untrusted even when their unkeyed digests match. JSON's
 // default UTF-8 output leaves C1 terminal controls and bidi overrides intact.
 std::string display_json(const Json& value) { return value.dump(-1, ' ', true); }
@@ -142,11 +150,17 @@ SimulationOutput simulate_impl(const input::LoadedScenario& loaded, const Simula
     Clock::time_point start;
     SimulationSummary summary;
     if (metrics) { *metrics = {}; }
-    const auto normalized = Json::parse(loaded.normalized_json);
     Json result{{"schema_version", 1}, {"model", model_id}, {"scenario_name", loaded.topology.scenario.name},
-        {"scenario_sha256", loaded.scenario_sha256}, {"events_sha256", digest(normalized.at("events"))},
-        {"assertions_sha256", digest(normalized.at("assertions"))}, {"status", "pass"},
+        {"scenario_sha256", loaded.scenario_sha256}, {"events_sha256", loaded.events_sha256},
+        {"assertions_sha256", loaded.assertions_sha256}, {"status", "pass"},
         {"events", Json::array()}, {"snapshots", Json::array()}, {"assertions", Json::array()}};
+    if (loaded.events_sha256.empty() || loaded.assertions_sha256.empty() ||
+        loaded.digest_source_sha256 != sha256_hex({loaded.normalized_json})) {
+        // The normalized document can be replaced after loading.
+        const auto normalized = Json::parse(loaded.normalized_json);
+        result["events_sha256"] = digest(normalized.at("events"));
+        result["assertions_sha256"] = digest(normalized.at("assertions"));
+    }
     const auto count = single_failures ? engine::single_failure_count(loaded.topology) : loaded.topology.scenario.events.size();
     if (single_failures) {
         result["analysis_mode"] = "n-1";
@@ -173,6 +187,7 @@ SimulationOutput simulate_impl(const input::LoadedScenario& loaded, const Simula
         detail::SnapshotWriter writer(loaded.topology);
         Json snapshot_document;
         std::string snapshot_routes;
+        std::string surrounding_fields;
         const auto run = single_failures ? engine::single_failures : engine::replay;
         run(loaded.topology, [&](const engine::Snapshot& snapshot) {
             SnapshotSample sample;
@@ -186,11 +201,9 @@ SimulationOutput simulate_impl(const input::LoadedScenario& loaded, const Simula
             const bool noop = snapshot.event && !snapshot.applied;
             if (!noop) {
                 snapshot_document = writer.fields(snapshot.state);
-                snapshot_routes = writer.routes(snapshot.tables);
-                std::string serialized;
-                detail::append_with_array(serialized, snapshot_document, "routes", snapshot_routes);
-                physical_bytes = serialized.size();
-                snapshot_hash = picosha2::hash256_hex_string(serialized);
+                writer.write_routes(snapshot_routes, snapshot.tables);
+                snapshot_hash = digest_with_array(snapshot_document, "routes", snapshot_routes, surrounding_fields);
+                physical_bytes = surrounding_fields.size() + snapshot_routes.size();
             }
             const auto id = snapshot.event ? "event-" + std::to_string(snapshot.event->sequence) : "baseline";
             if (metrics) {
@@ -341,8 +354,7 @@ SimulationOutput simulate_impl(const input::LoadedScenario& loaded, const Simula
     }
     published_snapshots += ']';
     std::string serialized;
-    detail::append_with_array(serialized, result, "snapshots", published_snapshots);
-    const auto hash = picosha2::hash256_hex_string(serialized);
+    const auto hash = digest_with_array(result, "snapshots", published_snapshots, serialized);
     result["canonical_sha256"] = hash;
     for (auto& assertion : result["assertions"]) {
         for (auto& finding : assertion["findings"]) { finding["result_sha256"] = hash; }
@@ -351,8 +363,10 @@ SimulationOutput simulate_impl(const input::LoadedScenario& loaded, const Simula
     summary.canonical_sha256 = hash;
     const auto code = status_code(summary.status);
     serialized.clear();
-    detail::append_with_array(serialized, result, "snapshots", published_snapshots);
-    return {std::move(serialized), code, std::move(summary)};
+    const auto offset = detail::append_with_array(serialized, result, "snapshots", {});
+    published_snapshots.insert(0, serialized, 0, offset);
+    published_snapshots.append(serialized, offset);
+    return {std::move(published_snapshots), code, std::move(summary)};
 }
 }
 SimulationOutput simulate(const input::LoadedScenario& loaded, const SimulationLimits& limits,
@@ -444,12 +458,14 @@ Json detail::read_result(const std::filesystem::path& file) {
             throw input::InputError("complete result must contain a snapshot");
         }
         std::map<std::string, const Json*> snapshots;
+        std::string surrounding_fields;
         for (const auto& snapshot : result.at("snapshots")) {
             const auto id = snapshot.at("id").get<std::string>();
             const auto snapshot_hash = snapshot.at("sha256").get<std::string>();
             Json physical{{"available_routers", snapshot.at("available_routers")},
-                {"administratively_up_links", snapshot.at("administratively_up_links")}, {"routes", snapshot.at("routes")}};
-            if (digest(physical) != snapshot_hash || !snapshots.emplace(id, &snapshot).second) {
+                {"administratively_up_links", snapshot.at("administratively_up_links")}, {"routes", nullptr}};
+            if (digest_with_array(physical, "routes", snapshot.at("routes").dump(), surrounding_fields) !=
+                    snapshot_hash || !snapshots.emplace(id, &snapshot).second) {
                 throw input::InputError("snapshot digest/identity mismatch");
             }
         }
