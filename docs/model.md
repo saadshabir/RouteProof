@@ -24,6 +24,8 @@ This document defines the behavior the engine must implement. The JSON Schemas d
 
 ## Forwarding calculation
 
+The loader assigns prefix indices in ascending numeric network address order. Each origin's `prefixes_by_origin` list and each router's forwarding table preserve that order. Assertion resolution and address lookup both binary-search the disjoint prefixes. Library callers constructing a `Scenario` directly must supply prefixes in the same numeric order. The serializer orders route rows by router ID and prefix text.
+
 Use a directed graph internally. An arc from router `x` to `y` uses the directional cost of `x`'s outgoing interface. Both directions of a physical link are usable only while the link is administratively up and both endpoint routers are available.
 
 When only a subset of available routers originates prefixes, compute distances to each active origin with Dijkstra over the reversed arcs. An outgoing interface is a first hop exactly when its forward cost plus the neighbor's distance equals the source's distance. When the per-source scratch budget may bind or every available router is an origin, run Dijkstra from each available source and propagate first-hop sets over the shortest-path DAG. Both calculations preserve parallel interfaces, sort next hops by `(neighbor, link, interface)`, and omit unreachable prefixes.

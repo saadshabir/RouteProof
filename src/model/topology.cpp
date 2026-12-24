@@ -35,6 +35,16 @@ std::string IPv4Prefix::to_string() const {
     return network.to_string() + "/" + std::to_string(length);
 }
 
+std::optional<PrefixIndex> Scenario::prefix_containing(const IPv4Address address) const noexcept {
+    auto candidate = std::ranges::upper_bound(prefixes, address.value, {},
+        [](const Prefix& prefix) { return prefix.network.network.value; });
+    if (candidate == prefixes.begin()) { return std::nullopt; }
+    // Disjoint prefixes leave only the last network starting at or before the address.
+    --candidate;
+    if (!candidate->network.contains(address)) { return std::nullopt; }
+    return static_cast<PrefixIndex>(candidate - prefixes.begin());
+}
+
 const char* event_type_name(const EventType type) noexcept {
     switch (type) {
         case EventType::link_down:
@@ -84,14 +94,6 @@ Topology build_topology(Scenario scenario) {
                             right.outgoing_interface, right.cost);
         });
     }
-    for (auto& owned_prefixes : topology.prefixes_by_origin) {
-        std::sort(owned_prefixes.begin(), owned_prefixes.end(),
-                  [&](const PrefixIndex left, const PrefixIndex right) {
-                      return topology.scenario.prefixes[left].network.to_string() <
-                             topology.scenario.prefixes[right].network.to_string();
-                  });
-    }
-
     return topology;
 }
 

@@ -18,6 +18,7 @@ struct DirectedArc {
 struct Topology {
     Scenario scenario;
     std::vector<std::vector<DirectedArc>> adjacency;
+    // Each origin retains its prefix indices in ascending order.
     std::vector<std::vector<PrefixIndex>> prefixes_by_origin;
     std::map<std::string, RouterIndex, std::less<>> router_index_by_id;
     std::map<std::string, LinkIndex, std::less<>> link_index_by_id;
