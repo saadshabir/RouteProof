@@ -11,7 +11,6 @@
 #include <cstdint>
 #include <fstream>
 #include <initializer_list>
-#include <iterator>
 #include <limits>
 #include <map>
 #include <set>
@@ -511,18 +510,11 @@ Scenario parse_document(const Node& root, const std::string& source) {
         const IPv4Address destination = parse_ipv4(
             scalar_string(destination_node, source, path + ".destination"), destination_node,
             source, path + ".destination");
-        const auto next_prefix = std::upper_bound(
-            scenario.prefixes.begin(), scenario.prefixes.end(), destination.value,
-            [](const std::uint32_t address, const Prefix& prefix) {
-                return address < prefix.network.network.value;
-            });
-        if (next_prefix == scenario.prefixes.begin() ||
-            !std::prev(next_prefix)->network.contains(destination)) {
+        const auto destination_prefix = scenario.prefix_containing(destination);
+        if (!destination_prefix) {
             fail(source, destination_node,
                  path + ".destination must belong to exactly one declared prefix");
         }
-        const PrefixIndex destination_prefix = static_cast<PrefixIndex>(
-            std::distance(scenario.prefixes.begin(), std::prev(next_prefix)));
         const Node quantifier_node = item["quantifier"];
         if (scalar_string(quantifier_node, source, path + ".quantifier") != "all") {
             fail(source, quantifier_node, "only quantifier 'all' is supported");
@@ -532,7 +524,7 @@ Scenario parse_document(const Node& root, const std::string& source) {
             fail(source, scope_node, "only scope 'every_snapshot' is supported");
         }
         scenario.assertions.push_back(ReachabilityAssertion{
-            id, source_router, destination, destination_prefix});
+            id, source_router, destination, *destination_prefix});
     }
     std::ranges::sort(scenario.assertions, {}, &ReachabilityAssertion::id);
 

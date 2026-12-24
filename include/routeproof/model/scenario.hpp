@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -75,9 +76,12 @@ struct Scenario {
     std::string name;
     std::vector<Router> routers;
     std::vector<Link> links;
+    // Validated prefixes are disjoint and sorted by numeric network address.
     std::vector<Prefix> prefixes;
     std::vector<Event> events;
     std::vector<ReachabilityAssertion> assertions;
+
+    [[nodiscard]] std::optional<PrefixIndex> prefix_containing(IPv4Address address) const noexcept;
 
     [[nodiscard]] bool initially_operational(const Link& link) const noexcept {
         return link.initially_admin_up && routers[link.a].initially_available &&

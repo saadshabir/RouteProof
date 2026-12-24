@@ -1,7 +1,5 @@
 #include "routeproof/forwarding/table.hpp"
 #include <algorithm>
-#include <numeric>
-#include <span>
 
 namespace routeproof::forwarding {
 namespace {
@@ -50,19 +48,7 @@ void compute_by_origin(const model::Topology& topology, const spf::PhysicalState
     spf::Workspace scratch;
     spf::NextHopSet first_hops;
     for (const auto origin : origins) {
-        std::span<const model::PrefixIndex> prefixes = topology.prefixes_by_origin[origin];
-        std::vector<model::PrefixIndex> index_order;
-        // A single active origin can emit every table in lookup order directly.
-        if (origins.size() == 1 && !std::ranges::is_sorted(prefixes)) {
-            if (prefixes.size() == topology.scenario.prefixes.size()) {
-                index_order.resize(prefixes.size());
-                std::iota(index_order.begin(), index_order.end(), model::PrefixIndex{0});
-            } else {
-                index_order.assign(prefixes.begin(), prefixes.end());
-                std::ranges::sort(index_order);
-            }
-            prefixes = index_order;
-        }
+        const auto& prefixes = topology.prefixes_by_origin[origin];
         spf::compute_to_origin(topology, state, origin, scratch);
         for (const auto source : scratch.order) {
             const auto distance = scratch.distances[source];
@@ -103,12 +89,8 @@ const Route* lookup(const Tables& tables, const model::RouterIndex router,
 }
 const Route* lookup(const model::Topology& topology, const Tables& tables,
                     const model::RouterIndex router, const model::IPv4Address destination) {
-    for (model::PrefixIndex index = 0; index < topology.scenario.prefixes.size(); ++index) {
-        if (topology.scenario.prefixes[index].network.contains(destination)) {
-            return lookup(tables, router, index);
-        }
-    }
-    return nullptr;
+    const auto prefix = topology.scenario.prefix_containing(destination);
+    return prefix ? lookup(tables, router, *prefix) : nullptr;
 }
 Tables compute(const model::Topology& topology, const spf::PhysicalState& state,
                const RoutingLimits& limits) {

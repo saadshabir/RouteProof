@@ -5,6 +5,7 @@
 #include <iostream>
 #include <limits>
 #include <utility>
+#include <vector>
 
 namespace {
 void require(bool condition, const char* message) {
@@ -14,6 +15,53 @@ template<class Exception, class Function>
 void rejects(Function function, const char* message) {
     try { function(); } catch (const Exception&) { return; }
     throw std::runtime_error(message);
+}
+void check_prefix_order() {
+    using namespace routeproof;
+    const auto loaded = input::parse_scenario(R"(
+schema_version: 1
+model: ospf_spf_v1
+name: interleaved-origins
+routers:
+  - {id: a, router_id: 0.0.0.1}
+  - {id: b, router_id: 0.0.0.2}
+  - {id: c, router_id: 0.0.0.3}
+links:
+  - {id: ab, a: a, b: b, cost_ab: 1, cost_ba: 2}
+  - {id: ac, a: a, b: c, cost_ab: 3, cost_ba: 4}
+prefixes:
+  - {prefix: 10.0.10.0/24, origin: b, stub_cost: 1}
+  - {prefix: 10.0.2.0/24, origin: b, stub_cost: 2}
+  - {prefix: 10.0.5.1/32, origin: c, stub_cost: 3}
+events: []
+assertions:
+  - {id: last, type: must_reach, source: a, destination: 10.0.10.255, quantifier: all, scope: every_snapshot}
+)");
+    const auto& topology = loaded.topology;
+    const auto& assertion = topology.scenario.assertions.at(0);
+    const auto source = assertion.source;
+    require(topology.prefixes_by_origin.at(topology.router_index_by_id.at("b")) ==
+            std::vector<model::PrefixIndex>{0, 2}, "origin prefixes must follow numeric network order");
+    require(assertion.destination_prefix == 2, "assertion must resolve to the last numeric prefix");
+    auto state = spf::initial_state(topology);
+    const auto all = forwarding::compute(topology, state);
+    const auto& routes = all.routers[source];
+    const auto lookup = [&](model::IPv4Address address) {
+        return forwarding::lookup(topology, all, source, address);
+    };
+    require(routes.size() == 3 && lookup({0x0a000200U}) == &routes[0] &&
+            lookup({0x0a000501U}) == &routes[1] && lookup(assertion.destination) == &routes[2],
+            "address lookup must match numeric table order across origins");
+    require(!lookup({0x0a0001ffU}) && !lookup({0x0a000502U}) && !lookup({0x0a000b00U}),
+            "address outside declared prefixes matched a route");
+
+    state.available_routers[topology.router_index_by_id.at("c")] = false;
+    const auto single = forwarding::compute(topology, state, {4, 2, 2});
+    const auto& remaining = single.routers[source];
+    require(remaining.size() == 2 && remaining[0].prefix == 0 && remaining[1].prefix == 2 &&
+            !forwarding::lookup(topology, single, source, {0x0a000501U}) &&
+            forwarding::lookup(topology, single, source, assertion.destination) == &remaining[1],
+            "one active origin must preserve noncontiguous prefix indices");
 }
 void check_mixed_spf_workspace() {
     using namespace routeproof;
@@ -195,6 +243,7 @@ int main(int argc, char** argv) {
         }
         rejects<std::logic_error>([&]{ routeproof::forwarding::validate(topology, state, corrupt); },
             "rank invariant accepted corruption");
+        check_prefix_order();
         check_mixed_spf_workspace();
         check_unavailable_sources();
         std::cout << "PASS routing contract: shared sets, lookup, connected cost, removal/restoration, resource boundaries, rank/overflow checks, 100000 unavailable sources and state dimensions\n";
