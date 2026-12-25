@@ -80,12 +80,6 @@ Json finding_json(const input::LoadedScenario& loaded, const engine::Snapshot& s
     }
     return result;
 }
-int status_code(const std::string& status) {
-    if (status == "pass") { return 0; }
-    if (status == "fail") { return 1; }
-    if (status == "incomplete") { return 3; }
-    throw input::InputError("invalid result status");
-}
 Json resilience_plan(const model::Scenario& scenario, std::size_t requested_cases) {
     Json excluded = Json::array();
     for (const auto& link : scenario.links) {
@@ -361,7 +355,7 @@ SimulationOutput simulate_impl(const input::LoadedScenario& loaded, const Simula
     }
     summary.status = result.at("status").get<std::string>();
     summary.canonical_sha256 = hash;
-    const auto code = status_code(summary.status);
+    const auto code = detail::status_code(summary.status);
     serialized.clear();
     const auto offset = detail::append_with_array(serialized, result, "snapshots", {});
     published_snapshots.insert(0, serialized, 0, offset);
@@ -400,6 +394,7 @@ Json detail::read_result(const std::filesystem::path& file) {
         content.append(buffer, static_cast<std::size_t>(stream.gcount()));
     }
     if (stream.bad()) { throw input::InputError("result read failed"); }
+    if (content.find('\0') != std::string::npos) { throw input::InputError("invalid result JSON: raw NUL byte"); }
     try {
         std::vector<std::set<std::string>> keys;
         auto result = Json::parse(content, [&](int depth, Json::parse_event_t event, Json& parsed) {
@@ -419,8 +414,8 @@ Json detail::read_result(const std::filesystem::path& file) {
             single_failures != result.contains("resilience")) {
             throw input::InputError("unsupported result analysis mode");
         }
-        const auto exit_code = status_code(result.at("status").get<std::string>());
         const auto hash = result.at("canonical_sha256").get<std::string>();
+        if (!result.at("assertions").is_array()) { throw input::InputError("result assertions must be an array"); }
         // Strip and restore the digest fields in place to avoid copying a
         // potentially large retained history just to verify its projection.
         result.erase("canonical_sha256");
@@ -435,162 +430,16 @@ Json detail::read_result(const std::filesystem::path& file) {
         for (auto& record : result.at("assertions")) {
             for (auto& finding : record.at("findings")) { finding["result_sha256"] = hash; }
         }
-        if (!result.at("snapshots").is_array() || !result.at("assertions").is_array()) {
-            throw input::InputError("result snapshots/assertions must be arrays");
-        }
-        if (exit_code == 3) {
-            if (!result.at("incomplete_reason").is_string() || result.at("incomplete_reason").get<std::string>().empty()) {
-                throw input::InputError("incomplete result must include a nonempty reason");
-            }
-            auto coverage_count = [&](const char* key) {
-                const auto& value = result.at(key);
-                if (!value.is_number_integer() || (!value.is_number_unsigned() && value.get<std::int64_t>() < 0)) {
-                    throw input::InputError("incomplete coverage counts must be nonnegative integers");
-                }
-                return value.get<std::uint64_t>();
-            };
-            const auto completed = coverage_count("completed_snapshots");
-            const auto requested = coverage_count("requested_snapshots");
-            if (completed != result.at("snapshots").size() || requested == 0 || completed > requested) {
-                throw input::InputError("incomplete result coverage mismatch");
-            }
-        } else if (result.at("snapshots").empty()) {
-            throw input::InputError("complete result must contain a snapshot");
-        }
-        std::map<std::string, const Json*> snapshots;
         std::string surrounding_fields;
-        for (const auto& snapshot : result.at("snapshots")) {
-            const auto id = snapshot.at("id").get<std::string>();
-            const auto snapshot_hash = snapshot.at("sha256").get<std::string>();
+        for (const auto& snapshot : array(result, "snapshots")) {
+            const auto snapshot_hash = field(snapshot, "sha256");
             Json physical{{"available_routers", snapshot.at("available_routers")},
                 {"administratively_up_links", snapshot.at("administratively_up_links")}, {"routes", nullptr}};
-            if (digest_with_array(physical, "routes", snapshot.at("routes").dump(), surrounding_fields) !=
-                    snapshot_hash || !snapshots.emplace(id, &snapshot).second) {
-                throw input::InputError("snapshot digest/identity mismatch");
+            if (digest_with_array(physical, "routes", snapshot.at("routes").dump(), surrounding_fields) != snapshot_hash) {
+                throw input::InputError("snapshot digest mismatch");
             }
         }
-        std::map<std::string, const Json*> failure_cases;
-        std::set<std::string> baseline_failures;
-        if (single_failures) {
-            const auto& resilience = result.at("resilience");
-            const auto& cases = resilience.at("cases");
-            const auto& completed = resilience.at("completed_cases");
-            const auto& requested = resilience.at("requested_cases");
-            if (!cases.is_array() || !completed.is_number_unsigned() || !requested.is_number_unsigned() ||
-                completed != cases.size() || completed.get<std::uint64_t>() > requested.get<std::uint64_t>() ||
-                (exit_code != 3 && completed != requested) ||
-                cases.size() != result.at("events").size() ||
-                snapshots.size() != (snapshots.empty() ? 0 : cases.size() + 1) ||
-                resilience.at("redundancy_definition") != "ecmp_first_hops" ||
-                (exit_code == 3 && result.at("requested_snapshots") != requested.get<std::uint64_t>() + 1)) {
-                throw input::InputError("N-1 coverage mismatch");
-            }
-            for (const auto& id : resilience.at("baseline_failed_requirements")) {
-                if (!baseline_failures.insert(id.get<std::string>()).second) {
-                    throw input::InputError("duplicate N-1 baseline failure");
-                }
-            }
-            std::set<std::string> observed_baseline_failures;
-            for (const auto& record : result.at("assertions")) {
-                if (record.at("snapshot_id") == "baseline" && status_code(record.at("status").get<std::string>()) != 0) {
-                    observed_baseline_failures.insert(record.at("assertion_id").get<std::string>());
-                }
-            }
-            if (baseline_failures != observed_baseline_failures) {
-                throw input::InputError("N-1 baseline failure summary mismatch");
-            }
-            std::set<std::pair<std::string, std::string>> targets;
-            for (std::size_t index = 0; index < cases.size(); ++index) {
-                const auto& value = cases[index];
-                const auto id = value.at("snapshot_id").get<std::string>();
-                const auto snapshot = snapshots.find(id);
-                const auto kind = value.at("failure").at("kind").get<std::string>();
-                const auto target = value.at("failure").at("target").get<std::string>();
-                const auto& event = result.at("events")[index];
-                if (snapshot == snapshots.end() || !failure_cases.emplace(id, &value).second ||
-                    (kind != "link" && kind != "router") || !targets.emplace(kind, target).second ||
-                    event.at("type") != kind + "_down" || event.at("disposition") != "applied" ||
-                    event.at("sequence") != index + 1 || event.at("id") != snapshot->second->at("event_id") ||
-                    event.at("sequence") != snapshot->second->at("sequence") ||
-                    event.at("snapshot_sha256") != snapshot->second->at("sha256")) {
-                    throw input::InputError("N-1 failure/snapshot reference mismatch");
-                }
-            }
-        }
-        int assertion_status = 0;
-        std::map<std::string, std::set<std::string_view>> assertion_ids;
-        for (const auto& record : result.at("assertions")) {
-            const auto snapshot = snapshots.find(record.at("snapshot_id").get<std::string>());
-            if (snapshot == snapshots.end() || snapshot->second->at("sha256") != record.at("snapshot_sha256")) {
-                throw input::InputError("assertion snapshot reference mismatch");
-            }
-            if (!assertion_ids[snapshot->first].insert(record.at("assertion_id").get_ref<const std::string&>()).second) {
-                throw input::InputError("duplicate assertion in snapshot");
-            }
-            const auto record_status = status_code(record.at("status").get<std::string>());
-            const auto& findings = record.at("findings");
-            if (!findings.is_array() || (record_status == 0) != findings.empty()) {
-                throw input::InputError("assertion status/findings mismatch");
-            }
-            int finding_status = 0;
-            for (const auto& finding : findings) {
-                const auto kind = finding.at("kind").get<std::string>();
-                if (kind != "source_down" && kind != "destination_down" && kind != "no_route" &&
-                    kind != "link_down" && kind != "next_hop_down" && kind != "loop" && kind != "incomplete") {
-                    throw input::InputError("unsupported finding kind");
-                }
-                finding_status = std::max(finding_status, kind == "incomplete" ? 3 : 1);
-                if (finding.at("assertion_id") != record.at("assertion_id") ||
-                    finding.at("snapshot_sha256") != snapshot->second->at("sha256") ||
-                    finding.at("scenario_sha256") != result.at("scenario_sha256") ||
-                    finding.at("event_id") != snapshot->second->at("event_id") ||
-                    finding.at("sequence") != snapshot->second->at("sequence")) {
-                    throw input::InputError("finding assertion/snapshot/scenario/event reference mismatch");
-                }
-                if (finding.at("terminal_reason") != kind) { throw input::InputError("finding terminal reason mismatch"); }
-            }
-            if (record_status != finding_status) { throw input::InputError("assertion status/finding kind mismatch"); }
-            bool endpoint = false;
-            if (single_failures) {
-                const auto scope = record.at("failure_scope").get<std::string>();
-                const bool baseline = baseline_failures.contains(record.at("assertion_id").get<std::string>());
-                const bool initial = record.at("snapshot_id") == "baseline";
-                const auto failure_case = failure_cases.find(record.at("snapshot_id").get<std::string>());
-                if (!initial && failure_case == failure_cases.end()) {
-                    throw input::InputError("N-1 assertion scope mismatch");
-                }
-                std::string expected_scope = "none";
-                if (record_status != 0) {
-                    expected_scope = initial || baseline ? "baseline" : "network";
-                    const auto& finding = findings.at(0);
-                    if (!initial) {
-                        const auto& failure = failure_case->second->at("failure");
-                        if (failure.at("kind") == "router") {
-                            if (finding.at("kind") == "source_down" && failure.at("target") == finding.at("source")) {
-                                expected_scope = "source_outage";
-                            } else if (finding.at("kind") == "destination_down" && failure.at("target") == finding.at("destination_origin")) {
-                                expected_scope = "destination_outage";
-                            }
-                        }
-                    }
-                }
-                if (scope != expected_scope) { throw input::InputError("N-1 assertion scope mismatch"); }
-                endpoint = expected_scope == "source_outage" || expected_scope == "destination_outage";
-                if (endpoint && findings.size() != 1) { throw input::InputError("N-1 endpoint outage mismatch"); }
-            } else if (record.contains("failure_scope")) { throw input::InputError("unexpected assertion failure scope"); }
-            if (!endpoint) { assertion_status = std::max(assertion_status, record_status); }
-        }
-        if (!snapshots.empty()) {
-            const auto& expected = assertion_ids[snapshots.begin()->first];
-            for (const auto& [id, snapshot] : snapshots) {
-                if (assertion_ids[id] != expected) {
-                    throw input::InputError("assertion coverage differs across snapshots");
-                }
-            }
-        }
-        if (exit_code != 3 && exit_code != assertion_status) {
-            throw input::InputError("result status/assertion outcomes mismatch");
-        }
+        validate_result(result);
         return result;
     } catch (const Json::exception& error) {
         throw input::InputError(std::string("invalid result JSON: ") + error.what());
@@ -598,7 +447,7 @@ Json detail::read_result(const std::filesystem::path& file) {
 }
 SimulationOutput explain(const std::filesystem::path& file, const std::string& assertion) {
     const auto result = detail::read_result(file);
-    const auto exit_code = status_code(result.at("status").get<std::string>());
+    const auto exit_code = detail::status_code(result.at("status").get<std::string>());
     try {
         std::ostringstream output;
         bool found = false;

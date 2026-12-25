@@ -290,6 +290,14 @@ public:
         }
     }
 
+    // The JSON lexer treats a raw NUL as end-of-input, even mid-buffer.
+    void reject_raw_nul(const std::string& source) {
+        const auto offset = text_.find('\0');
+        if (offset == std::string_view::npos) { return; }
+        while (cursor_ < offset) { advance(); }
+        fail_at(source, mark_, "invalid JSON: raw NUL byte");
+    }
+
     bool null() override {
         const Token token = take_scalar();
         builder_.OnNull(token.mark, YAML::NullAnchor);
@@ -446,11 +454,15 @@ Document read_document(const std::string_view text, const std::string& source,
         content.remove_prefix(3U);
     }
     const std::size_t first = content.find_first_not_of(" \t\r\n");
-    if (force_json ||
-        (first != std::string_view::npos && (content[first] == '{' || content[first] == '['))) {
+    // BOM-less UTF-16LE and UTF-32LE flow YAML can start with an ASCII
+    // delimiter followed by a zero byte. Let yaml-cpp detect that encoding.
+    const bool flow = first != std::string_view::npos && (content[first] == '{' || content[first] == '[');
+    const bool wide_yaml = text.size() >= 2 && text[1] == '\0';
+    if (force_json || (flow && !wide_yaml)) {
         Document document;
         BoundedBuilder builder{document, source, limits};
         JsonReader reader{text, builder};
+        reader.reject_raw_nul(source);
         if (Json::sax_parse(text.begin(), text.end(), &reader)) {
             return document;
         }

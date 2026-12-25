@@ -71,6 +71,7 @@ add_library(routeproof_core STATIC
     src/engine/replay.cpp
     src/analysis/reachability.cpp
     src/output/simulation.cpp
+    src/output/result_validation.cpp
     src/output/comparison.cpp
     src/bench/measurement.cpp
 )
@@ -121,6 +122,9 @@ if(BUILD_TESTING)
     routeproof_add_python_check(replay.independent_replay tests/reference/check_replay.py "${routeproof_cli}")
     routeproof_add_python_check(reports.semantic_comparisons tests/integration/check_comparisons.py
         "${routeproof_cli}" "${CMAKE_CURRENT_SOURCE_DIR}/examples/${routeproof_diamond}")
+    routeproof_add_cpp_check(reports.result_validation routeproof_result_validation_check result_validation.cpp
+        "${routeproof_diamond}" nlohmann_json::nlohmann_json)
+    target_include_directories(routeproof_result_validation_check PRIVATE src)
     routeproof_add_cpp_check(resilience.single_failures routeproof_single_failures_check single_failures.cpp
         "${routeproof_diamond}" nlohmann_json::nlohmann_json)
     routeproof_add_python_check(resilience.independent_oracle tests/reference/check_single_failures.py "${routeproof_cli}")
@@ -130,7 +134,7 @@ if(BUILD_TESTING)
     routeproof_add_python_check(workflows.launcher_contract tests/workflows/check_launcher.py)
     set_tests_properties(
         input.input_regressions routing.routing_contract routing.independent_oracle
-        replay.replay_checker replay.independent_replay reports.semantic_comparisons
+        replay.replay_checker replay.independent_replay reports.semantic_comparisons reports.result_validation
         resilience.single_failures resilience.independent_oracle frr.offline_harness
         bench.harness_contract workflows.acceptance_contract workflows.launcher_contract
         PROPERTIES TIMEOUT 60)

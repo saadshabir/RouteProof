@@ -90,6 +90,9 @@ def main() -> int:
         reject(write("nested-duplicate.json", nested_duplicate), b"duplicate mapping key")
         reject(write("surrogate.json", json.dumps(BASE).replace('"review"', '"\\ud800"')), b"invalid JSON")
         reject(write("trailing-comma.json", json.dumps(BASE)[:-1] + ',}'), b"invalid JSON")
+        for filename in ("nul.json", "nul.JSON", "detected.yaml"):
+            for suffix in (b"\x00", b" \n\x00{}"):
+                reject(write(filename, escaped.read_bytes() + suffix), b"invalid JSON")
         reject(write("yaml-disguised.json", '{name: review}'), b"invalid JSON")
         typed = json.dumps(BASE).replace('"schema_version": 1', '"schema_version": "1"')
         location = reject(write("integer-string.json", typed), b"schema_version must be an integer")
@@ -119,6 +122,11 @@ assertions: *empty
         assert alias.returncode == 0 and alias.stdout == plain.stdout
         simple_flow = '{schema_version: 1, name: review, model: ospf_spf_v1, routers: [{id: r1, router_id: 192.0.2.1}], links: [], prefixes: [{prefix: 10.0.0.0/24, origin: r1, stub_cost: 1}], events: [], assertions: []}'
         assert invoke(write("simple-flow.yaml", simple_flow), True).stdout == plain.stdout
+        for encoding in ("utf-16le", "utf-32le"):
+            encoded = simple_flow.encode(encoding)
+            decoded = invoke(write("wide-flow.yaml", encoded), True)
+            assert decoded.returncode == 0 and decoded.stdout == plain.stdout, (encoding, decoded.stderr)
+            reject(write("wide-flow.json", encoded), b"invalid JSON: raw NUL byte")
         reject(write("cycle.yaml", '&a {child: &b [*a]}'), b"recursive YAML aliases")
         print("PASS nonrecursive aliases, flow YAML, alias-cycle rejection")
 

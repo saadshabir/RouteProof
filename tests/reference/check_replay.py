@@ -282,16 +282,10 @@ def check_explain_regressions(binary, original, directory):
     result = copy.deepcopy(original)
     for record in result['assertions']:
         for finding in record['findings']:
-            finding['source'] = finding['destination'] = controlled
-            for step in finding['path']:
-                step['router'] = controlled
-                hop = step['next_hop']
-                hop['interface' if 'link' in hop else 'action'] = controlled
-            if 'reachable_component' in finding:
-                finding['reachable_component'] = [controlled]
-                finding['destination_origin'] = controlled
-                finding['frontier'] = [{'link': controlled}]
-            finding['cycle_entry'] = controlled
+            # Keep path actions, endpoint availability and cycle metadata consistent.
+            finding['destination'] = controlled
+            if 'frontier' in finding:
+                finding['frontier'][0]['link'] = controlled
     process = explain(result)
     assert process.returncode == 1, process.stderr
     assert '\\u009b' in process.stdout and '\\u202e' in process.stdout and '\\u001b' in process.stdout
