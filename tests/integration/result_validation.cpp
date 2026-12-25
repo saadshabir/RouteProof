@@ -9,7 +9,9 @@
 namespace {
 using namespace routeproof;
 using Json = nlohmann::json;
-using output::detail::validate_result;
+void validate_result(const Json& result) {
+    output::detail::validate_result(output::detail::ResultDocument(result));
+}
 
 void reject(const Json& result, const char* message) {
     try { validate_result(result); } catch (const input::InputError&) { return; }

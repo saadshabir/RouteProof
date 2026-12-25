@@ -7,7 +7,6 @@
 #include "routeproof/bench/measurement.hpp"
 #include <chrono>
 #include <nlohmann/json.hpp>
-#include <fstream>
 #include <algorithm>
 #include <map>
 #include <memory>
@@ -19,14 +18,8 @@ namespace routeproof::output {
 namespace {
 using Json = nlohmann::json;
 using routeproof::detail::sha256_hex;
-std::string digest(const Json& value) { return sha256_hex({value.dump()}); }
-std::string digest_with_array(const Json& document, std::string_view field, std::string_view array,
-                              std::string& surrounding_fields) {
-    surrounding_fields.clear();
-    const auto offset = detail::append_with_array(surrounding_fields, document, field, {});
-    const std::string_view fields = surrounding_fields;
-    return sha256_hex({fields.substr(0, offset), array, fields.substr(offset)});
-}
+using detail::digest;
+using detail::digest_with_array;
 // Result files are untrusted even when their unkeyed digests match. JSON's
 // default UTF-8 output leaves C1 terminal controls and bidi overrides intact.
 std::string display_json(const Json& value) { return value.dump(-1, ' ', true); }
@@ -382,71 +375,9 @@ std::string run_manifest(const input::LoadedScenario& loaded, const SimulationOu
     if (!summary.analysis_mode.empty()) { result["analysis_mode"] = summary.analysis_mode; }
     return result.dump();
 }
-Json detail::read_result(const std::filesystem::path& file) {
-    std::ifstream stream(file, std::ios::binary);
-    if (!stream) { throw input::InputError("cannot read result file"); }
-    std::string content;
-    char buffer[8192];
-    while (stream.read(buffer, sizeof(buffer)) || stream.gcount() != 0) {
-        if (content.size() + static_cast<std::size_t>(stream.gcount()) > 64U * 1024U * 1024U) {
-            throw input::InputError("result input byte budget exceeded");
-        }
-        content.append(buffer, static_cast<std::size_t>(stream.gcount()));
-    }
-    if (stream.bad()) { throw input::InputError("result read failed"); }
-    if (content.find('\0') != std::string::npos) { throw input::InputError("invalid result JSON: raw NUL byte"); }
-    try {
-        std::vector<std::set<std::string>> keys;
-        auto result = Json::parse(content, [&](int depth, Json::parse_event_t event, Json& parsed) {
-            if (depth > 128) { throw input::InputError("result nesting budget exceeded"); }
-            if (event == Json::parse_event_t::object_start) { keys.emplace_back(); }
-            if (event == Json::parse_event_t::key && !keys.back().insert(parsed.get<std::string>()).second) {
-                throw input::InputError("duplicate result JSON key");
-            }
-            if (event == Json::parse_event_t::object_end) { keys.pop_back(); }
-            return true;
-        });
-        if (result.at("schema_version") != 1 || result.at("model") != model_id) {
-            throw input::InputError("unsupported result schema/model");
-        }
-        const bool single_failures = result.contains("analysis_mode");
-        if ((single_failures && result.at("analysis_mode") != "n-1") ||
-            single_failures != result.contains("resilience")) {
-            throw input::InputError("unsupported result analysis mode");
-        }
-        const auto hash = result.at("canonical_sha256").get<std::string>();
-        if (!result.at("assertions").is_array()) { throw input::InputError("result assertions must be an array"); }
-        // Strip and restore the digest fields in place to avoid copying a
-        // potentially large retained history just to verify its projection.
-        result.erase("canonical_sha256");
-        for (auto& record : result.at("assertions")) {
-            for (auto& finding : record.at("findings")) {
-                if (finding.at("result_sha256") != hash) { throw input::InputError("finding result digest mismatch"); }
-                finding.erase("result_sha256");
-            }
-        }
-        if (digest(result) != hash) { throw input::InputError("canonical result digest mismatch"); }
-        result["canonical_sha256"] = hash;
-        for (auto& record : result.at("assertions")) {
-            for (auto& finding : record.at("findings")) { finding["result_sha256"] = hash; }
-        }
-        std::string surrounding_fields;
-        for (const auto& snapshot : array(result, "snapshots")) {
-            const auto snapshot_hash = field(snapshot, "sha256");
-            Json physical{{"available_routers", snapshot.at("available_routers")},
-                {"administratively_up_links", snapshot.at("administratively_up_links")}, {"routes", nullptr}};
-            if (digest_with_array(physical, "routes", snapshot.at("routes").dump(), surrounding_fields) != snapshot_hash) {
-                throw input::InputError("snapshot digest mismatch");
-            }
-        }
-        validate_result(result);
-        return result;
-    } catch (const Json::exception& error) {
-        throw input::InputError(std::string("invalid result JSON: ") + error.what());
-    }
-}
 SimulationOutput explain(const std::filesystem::path& file, const std::string& assertion) {
-    const auto result = detail::read_result(file);
+    const auto run = detail::read_result(file);
+    const auto& result = run.document;
     const auto exit_code = detail::status_code(result.at("status").get<std::string>());
     try {
         std::ostringstream output;

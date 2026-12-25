@@ -200,8 +200,33 @@ def check_result_validation(binary, diamond, replay, sweep, directory):
         write_json(path, document)
         reject()
 
-    for suffix in (b"\0", b" \n\0{}"):
+    for suffix in (b"\0", b" \n\0{}", b"{}", b"\xff"):
         path.write_bytes(replay.read_bytes() + suffix)
+        reject()
+
+    # A parser keeping only the last occurrence would see the original
+    # digest-valid document. Check decoded keys within a nested object too.
+    raw = replay.read_bytes()
+    for key, duplicate in [(b'"schema_version":', b'"schema_version":0,'),
+                           (b'"assertion_id":', br'"assertion_\u0069d":null,')]:
+        assert key in raw
+        path.write_bytes(raw.replace(key, duplicate + key, 1))
+        reject()
+
+    # Preserve the root-zero depth boundary for scalars, keys and containers.
+    # Extra fields participate in the digest even when reports ignore them.
+    for leaf, levels in ((0, 127), ({}, 127), ([], 127), ({"key": True}, 126)):
+        nested = copy.deepcopy(leaf)
+        for _ in range(levels):
+            nested = [nested]
+        doc = json.loads(raw)
+        doc["extra"] = nested
+        rehash(doc)
+        write_json(path, doc)
+        assert json.loads(cli(binary, "summary", path))["status"] == "fail"
+        doc["extra"] = [nested]
+        rehash(doc)
+        write_json(path, doc)
         reject()
 
     def reorder(doc):
@@ -282,6 +307,18 @@ def check_result_validation(binary, diamond, replay, sweep, directory):
     rehash(loop)
     write_json(path, loop)
     assert "cycle enters at step 0" in cli(binary, "explain", path, "--assertion", "a-to-d", code=1)
+    # Index by key without changing array order in the hashed document.
+    reordered = copy.deepcopy(loop)
+    change_state(reordered, 1, "routes", routes[::-1])
+    rehash(reordered)
+    write_json(path, reordered)
+    assert "cycle enters at step 0" in cli(binary, "explain", path, "--assertion", "a-to-d", code=1)
+    assert json.loads(cli(binary, "summary", path))["status"] == "fail"
+    assert json.loads(cli(binary, "compare", replay, path, "--to", "event-1"))["ecmp_changes"]
+    # Keep event counts unchanged while duplicating a nonadjacent route key.
+    duplicate = copy.deepcopy(routes)
+    duplicate[2]["router"] = duplicate[0]["router"]
+    malformed(loop, lambda d: change_state(d, 1, "routes", duplicate))
     for mutate in (
         lambda f: f.update(cycle_entry=1),
         lambda f: f.pop("cycle_entry"),
@@ -323,6 +360,15 @@ def check_result_validation(binary, diamond, replay, sweep, directory):
     cli(binary, "n-1", source, "--out", directory / "degraded", code=1)
     saved = directory / "degraded/result.json"
     failures = json.loads(saved.read_text())
+    # Input order need not match the lexical order of a report.
+    reordered = copy.deepcopy(failures)
+    reordered["assertions"].reverse()
+    rehash(reordered)
+    write_json(path, reordered)
+    assert not json.loads(cli(binary, "compare", saved, path))["other_assertion_changes"]
+    for file in (saved, path):
+        summary = json.loads(cli(binary, "summary", file))
+        assert [issue["assertion_id"] for issue in summary["affected_assertions"]] == ["a-to-d", "b-to-d"]
     first = failures["resilience"]["cases"][0]
     assert first["failed_requirements"] == ["a-to-d"] and first["preexisting_failures"] == ["b-to-d"]
     assert "network" in cli(binary, "explain", saved, "--assertion", "a-to-d", code=1)

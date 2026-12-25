@@ -56,6 +56,53 @@ Checkpoint summaries include declared, attempted and completed cell counts. A
 sweep is complete only after every declared cell completes, including when an
 interruption occurs between cells.
 
+## Saved-result readers
+
+Run the reader benchmark separately from the frozen simulation profiles.
+Pass one Release executable or several to compare builds on the same files.
+
+```sh
+python3 tools/bench/measure_readers.py build/host-release/routeproof --repeats 7
+```
+
+The first executable generates each result once, outside the timed region.
+The script checks exit codes and compares stdout and stderr byte for byte
+across all runs. It reports median wall time for fresh CLI processes after
+one warmup per command and binary. This includes startup, reading, parsing,
+digest and semantic checks, report generation and capturing the output.
+
+The width cases hold the total at 16,384 connected routes (about 2.31 MB).
+No-op events split those rows across 16, 4, 2 or 1 snapshots. The ring case
+uses the scaling profile's `ring-64` result (7,842,935 bytes) and compares
+the baseline to `event-1`.
+
+Local medians in milliseconds on macOS arm64, Apple Clang 21 Release, seven
+samples per column, with background load uncontrolled. The two middle columns
+are development experiments using the original report indexes.
+
+| Workload | Original at `ccef460` | SAX check then parse | Single pass | Single pass with shared indexes |
+|---|---:|---:|---:|---:|
+| 1,024 rows per snapshot, explain | 58.93 | 41.72 | 31.36 | 31.44 |
+| 4,096 rows per snapshot, explain | 116.24 | 40.90 | 31.33 | 31.27 |
+| 8,192 rows per snapshot, explain | 193.55 | 41.05 | 31.11 | 31.04 |
+| 16,384 rows per snapshot, explain | 343.93 | 40.39 | 30.57 | 30.27 |
+| ring-64 explain | 292.94 | 130.42 | 100.73 | 98.62 |
+| ring-64 compare | 298.48 | 137.74 | 106.57 | 105.21 |
+| ring-64 summary | 305.77 | 143.13 | 112.96 | 105.60 |
+
+The original callback parser searched the parent array for discarded values
+after each object. The single-pass reader uses nlohmann/json SAX events to
+check depth and insert each decoded key once. Reports reuse validated assertion
+groups and merge sorted route views. Unordered rows are sorted in the view
+so the saved order and digest projection stay intact.
+
+The `resilience.independent_oracle` test exercises the fragmented 16-router
+N−1 case under the existing ten-second subprocess limit. On a local Ubuntu
+24.04 arm64 container with Clang 19 ASan/UBSan, `explain --assertion check-0-0`
+on its 5,083,582-byte result took 5.98 s before and 2.54 s after (medians
+of three runs following one warmup). Both builds finished within the limit
+on this host. Hosted runner timings may differ.
+
 ## Boundaries and memory
 
 An instrumented `bench-sample FILE --out DIR` runs the exact `simulate` pipeline and

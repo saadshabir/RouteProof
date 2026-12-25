@@ -71,6 +71,7 @@ add_library(routeproof_core STATIC
     src/engine/replay.cpp
     src/analysis/reachability.cpp
     src/output/simulation.cpp
+    src/output/result_document.cpp
     src/output/result_validation.cpp
     src/output/comparison.cpp
     src/bench/measurement.cpp
