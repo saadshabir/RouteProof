@@ -9,7 +9,6 @@
 #include <map>
 #include <optional>
 #include <set>
-#include <tuple>
 #include <utility>
 #include <vector>
 #include <nlohmann/json.hpp>
@@ -18,26 +17,20 @@ namespace routeproof::output {
 namespace {
 using Json = nlohmann::json;
 using Text = std::string_view;
-using RouteKey = std::pair<Text, Text>;
-using Routes = std::map<RouteKey, const Json*>;
+using detail::Routes;
+using detail::RouteKey;
+using detail::array;
+using detail::field;
+using detail::Hop;
+using detail::Hops;
+using detail::index_hops;
+using detail::index_routes;
 using Assertions = std::map<Text, const Json*>;
-using Hop = std::tuple<Text, Text, Text>;
-using Hops = std::set<Hop>;
 
 constexpr std::array route_categories{
     "added_routes", "withdrawn_routes", "metric_changes", "ecmp_changes", "route_attribute_changes"
 };
 enum RouteChange { added, withdrawn, metric, ecmp, attributes };
-
-Text field(const Json& value, const char* key) {
-    return value.at(key).get_ref<const std::string&>();
-}
-
-const Json& array(const Json& value, const char* key) {
-    const auto& items = value.at(key);
-    if (!items.is_array()) { throw input::InputError(std::string(key) + " must be an array"); }
-    return items;
-}
 
 struct Snapshot {
     const Json* document;
@@ -98,17 +91,6 @@ struct Run {
     bool incomplete() const { return document.at("status") == "incomplete"; }
 };
 
-Routes index_routes(const Snapshot& snapshot) {
-    Routes routes;
-    for (const auto& route : array(*snapshot.document, "routes")) {
-        const RouteKey key{field(route, "router"), field(route, "prefix")};
-        if (!routes.emplace(key, &route).second) {
-            throw input::InputError("duplicate router/prefix route in snapshot");
-        }
-    }
-    return routes;
-}
-
 template<typename Map, typename Visit>
 void visit_union(const Map& before, const Map& after, Visit visit) {
     auto left = before.begin(), right = after.begin();
@@ -125,14 +107,6 @@ void visit_union(const Map& before, const Map& after, Visit visit) {
             ++right;
         }
     }
-}
-
-Hops hop_set(const Json& rows) {
-    Hops hops;
-    for (const auto& row : rows) {
-        hops.emplace(field(row, "neighbor"), field(row, "link"), field(row, "interface"));
-    }
-    return hops;
 }
 
 Json hop_difference(const Hops& before, const Hops& after) {
@@ -223,7 +197,7 @@ void compare_routes(const Routes& before, const Routes& after, RouteBudget& budg
         const auto& right_hops = array(*right, "next_hops");
         budget.charge(left_hops.size() + right_hops.size());
         if (left_hops == right_hops) { return; }
-        const auto old_set = hop_set(left_hops), new_set = hop_set(right_hops);
+        const auto old_set = index_hops(left_hops), new_set = index_hops(right_hops);
         if (old_set != new_set) {
             record(ecmp, [&] {
                 return Json{{"before_count", old_set.size()}, {"after_count", new_set.size()},
@@ -287,19 +261,8 @@ struct AssertionImpact {
 };
 
 Json timeline_event(const Run& run, std::size_t index, bool sweep) {
-    const auto& events = array(run.document, "events");
-    const auto& event = events.at(index - 1);
-    const auto& sequence = event.at("sequence");
-    if (!sequence.is_number_unsigned() || sequence == 0 ||
-        (index > 1 && sequence <= events.at(index - 2).at("sequence"))) {
-        throw input::InputError("event sequences must be positive and strictly increasing");
-    }
-    const auto& snapshot = *run.snapshots[index].document;
-    if (event.at("id") != snapshot.at("event_id") || sequence != snapshot.at("sequence") ||
-        event.at("snapshot_sha256") != snapshot.at("sha256")) {
-        throw input::InputError("event/snapshot order mismatch");
-    }
-    Json identity{{"id", event.at("id")}, {"type", event.at("type")}, {"sequence", sequence},
+    const auto& event = run.document.at("events").at(index - 1);
+    Json identity{{"id", event.at("id")}, {"type", event.at("type")}, {"sequence", event.at("sequence")},
         {"at_ns", event.at("at_ns")}, {"disposition", event.at("disposition")}};
     if (sweep) { identity["failure"] = run.document.at("resilience").at("cases").at(index - 1).at("failure"); }
     return identity;
@@ -320,7 +283,7 @@ Report compare(const std::filesystem::path& before, const std::filesystem::path&
             {"before", left.selection(old_snapshot)}, {"after", right.selection(new_snapshot)}};
         RouteImpact impact;
         RouteBudget budget;
-        compare_routes(index_routes(old_snapshot), index_routes(new_snapshot), budget, impact, &report);
+        compare_routes(index_routes(*old_snapshot.document), index_routes(*new_snapshot.document), budget, impact, &report);
         report["route_counts"] = impact.count_json();
         auto changes = compare_assertions(old_snapshot, new_snapshot, true);
         report["newly_failing_assertions"] = std::move(changes.newly_failing);
@@ -337,10 +300,6 @@ Report summarize(const std::filesystem::path& file) {
         const auto document = detail::read_result(file);
         const Run run(document);
         const bool sweep = document.contains("analysis_mode");
-        if (array(document, "events").size() != (run.snapshots.empty() ? 0 : run.snapshots.size() - 1) ||
-            (!run.snapshots.empty() && run.snapshots.front().document->at("id") != "baseline")) {
-            throw input::InputError("result timeline is missing its baseline or events");
-        }
         Json report = run.identity();
         report.update(Json{{"schema_version", 1}, {"model", model_id}, {"kind", "run_summary"},
             {"comparison_basis", sweep ? "baseline" : "previous_snapshot"}});
@@ -370,7 +329,7 @@ Report summarize(const std::filesystem::path& file) {
                     ++impact.incomplete;
                 }
             }
-            auto current = index_routes(snapshot);
+            auto current = index_routes(*snapshot.document);
             if (i != 0) {
                 const auto& previous = run.snapshots[sweep ? 0 : i - 1];
                 auto event = timeline_event(run, i, sweep);

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Check semantic comparison and summary through the public CLI."""
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -164,17 +165,7 @@ def run(binary, diamond, directory):
     assert not cli(binary, "compare", result, result, "--to", "unknown", code=2)
 
     document = json.loads(result.read_text())
-    for duplicate in (False, True):
-        malformed = json.loads(result.read_text())
-        if duplicate:
-            malformed["assertions"].append(malformed["assertions"][0].copy())
-        else:
-            malformed["assertions"] = [record for record in malformed["assertions"] if record["status"] == "pass"]
-            malformed["status"] = "pass"
-        rehash(malformed)
-        path = write_json(directory / "bad-coverage.json", malformed)
-        for args in [("explain", path, "--assertion", "a-to-d"), ("summary", path), ("compare", path, result)]:
-            assert not cli(binary, *args, code=2)
+    check_result_validation(binary, diamond, result, sweep / "result.json", directory)
     for completed in (0, 3):
         partial = {**document, "status": "incomplete", "incomplete_reason": "test budget reached",
                    "completed_snapshots": completed, "requested_snapshots": len(document["snapshots"]),
@@ -194,12 +185,169 @@ def run(binary, diamond, directory):
     assert not cli(binary, "summary", bad, code=2)
     assert not cli(binary, "compare", result, bad, code=2)
 
-    # Keep event/snapshot references intact while putting the pairs out of order.
-    document["events"][1], document["events"][3] = document["events"][3], document["events"][1]
-    document["snapshots"][2], document["snapshots"][4] = document["snapshots"][4], document["snapshots"][2]
-    rehash(document)
-    out_of_order = write_json(directory / "out-of-order.json", document)
-    assert not cli(binary, "summary", out_of_order, code=2)
+
+def check_result_validation(binary, diamond, replay, sweep, directory):
+    path = directory / "supplied.json"
+
+    def reject():
+        for args in [("explain", path, "--assertion", "a-to-d"), ("summary", path), ("compare", replay, path)]:
+            assert not cli(binary, *args, code=2)
+
+    def malformed(original, mutate):
+        document = copy.deepcopy(original)
+        mutate(document)
+        rehash(document)
+        write_json(path, document)
+        reject()
+
+    for suffix in (b"\0", b" \n\0{}"):
+        path.write_bytes(replay.read_bytes() + suffix)
+        reject()
+
+    def reorder(doc):
+        # Keep event/snapshot references intact while putting the pairs out of order.
+        events, snapshots = doc["events"], doc["snapshots"]
+        events[1], events[3] = events[3], events[1]
+        snapshots[2], snapshots[4] = snapshots[4], snapshots[2]
+
+    def duplicate_id(doc):
+        doc["events"][1]["id"] = doc["snapshots"][2]["event_id"] = doc["events"][0]["id"]
+        doc["assertions"][2]["findings"][0]["event_id"] = doc["events"][0]["id"]
+
+    document = json.loads(replay.read_text())
+    for mutate in (
+        reorder, duplicate_id,
+        lambda d: d["events"].pop(),
+        lambda d: d["events"][0].update(id="wrong"),
+        lambda d: d["events"][0].update(snapshot_sha256="0" * 64),
+        lambda d: d["events"][0].update(disposition="noop"),
+        lambda d: d["events"][0].update(type="router_down"),
+        lambda d: d["events"][1].update(at_ns=0),
+        lambda d: d["snapshots"][0].update(sequence=1),
+        lambda d: d["snapshots"][1].update(sequence=2),
+        lambda d: d["assertions"].append(copy.deepcopy(d["assertions"][0])),
+        lambda d: d.update(assertions=[r for r in d["assertions"] if r["status"] == "pass"], status="pass"),
+    ):
+        malformed(document, mutate)
+
+    for mutate in (
+        lambda f: f.update(path=[]),
+        lambda f: f.update(destination="10.10.4.2"),
+        lambda f: f["path"][0].update(router="b"),
+        lambda f: f["path"][0]["next_hop"].update(action="loop"),
+        lambda f: f["path"][0]["route_decision"].update(kind="ospf", metric=3),
+        lambda f: f.update(cycle_entry=0),
+        lambda f: f.update(reachable_component=["b"]),
+        lambda f: f.update(reachable_component=["a", "c", "b", "a"]),
+        lambda f: f.update(unreachable_origin="b"),
+        lambda f: f["frontier"][0].update(state="endpoint_unavailable"),
+    ):
+        malformed(document, lambda d: mutate(d["assertions"][2]["findings"][0]))
+
+    def swap_targets(doc, index):
+        first, second = (case["failure"] for case in doc["resilience"]["cases"][index:index + 2])
+        first["target"], second["target"] = second["target"], first["target"]
+
+    def change_state(doc, index, field, replacement=None):
+        # Recompute every affected digest, including the physical snapshot.
+        snapshot = doc["snapshots"][index]
+        if replacement is None:
+            snapshot[field].pop()
+        else:
+            snapshot[field] = replacement
+        physical = {k: snapshot[k] for k in ("available_routers", "administratively_up_links", "routes")}
+        data = json.dumps(physical, sort_keys=True, separators=(",", ":")).encode()
+        snapshot["sha256"] = hashlib.sha256(data).hexdigest()
+        doc["events"][index - 1]["snapshot_sha256"] = snapshot["sha256"]
+        for record in doc["assertions"]:
+            if record["snapshot_id"] == snapshot["id"]:
+                record["snapshot_sha256"] = snapshot["sha256"]
+                for finding in record["findings"]:
+                    finding["snapshot_sha256"] = snapshot["sha256"]
+
+    # A supplied forwarding table may have a cycle even though converged SPF
+    # cannot produce one. Check the actual a -> c -> a edges and repeated vertex.
+    loop = copy.deepcopy(document)
+    snapshot = loop["snapshots"][1]
+    routes = copy.deepcopy(snapshot["routes"])
+    routes[2]["next_hops"] = [{"neighbor": "a", "link": "ac", "interface": "ac@c"}]
+    steps = [{"router": r["router"], "route_decision": {"kind": r["kind"], "metric": r["metric"]},
+              "next_hop": copy.deepcopy(r["next_hops"][0])} for r in (routes[0], routes[2], routes[0])]
+    steps[-1]["next_hop"] = {"action": "loop"}
+    finding = copy.deepcopy(loop["assertions"][4]["findings"][0])
+    finding.update(kind="loop", terminal_reason="loop", cycle_entry=0, path=steps,
+                   sequence=1, event_id=snapshot["event_id"], message="Universal ECMP delivery failed: loop")
+    loop["assertions"][1].update(status="fail", findings=[finding])
+    change_state(loop, 1, "routes", routes)
+    rehash(loop)
+    write_json(path, loop)
+    assert "cycle enters at step 0" in cli(binary, "explain", path, "--assertion", "a-to-d", code=1)
+    for mutate in (
+        lambda f: f.update(cycle_entry=1),
+        lambda f: f.pop("cycle_entry"),
+        lambda f: f["path"][0]["next_hop"].update(interface="wrong"),
+        lambda f: f["path"][0]["next_hop"].update(extra="ignored"),
+        lambda f: f["path"][1].update(router="b"),
+        lambda f: f["path"].pop(),
+    ):
+        malformed(loop, lambda d: mutate(d["assertions"][1]["findings"][0]))
+
+    document = json.loads(sweep.read_text())
+    for mutate in (
+        lambda d: swap_targets(d, 0),
+        lambda d: swap_targets(d, 5),
+        lambda d: change_state(d, 1, "administratively_up_links", ["ab", "bd", "cd"]),
+        lambda d: change_state(d, 6, "available_routers", ["a", "b", "d"]),
+        lambda d: change_state(d, 1, "available_routers"),
+        lambda d: change_state(d, 6, "administratively_up_links"),
+        lambda d: change_state(d, 1, "administratively_up_links"),
+        lambda d: d["resilience"]["cases"][0]["failed_requirements"].append("a-to-d"),
+        lambda d: d["resilience"]["cases"][0]["preexisting_failures"].append("a-to-d"),
+        lambda d: d["resilience"]["cases"][4]["endpoint_outages"].clear(),
+        lambda d: d["resilience"]["cases"][4]["endpoint_outages"][0].update(kind="destination_outage"),
+        lambda d: d["resilience"]["cases"][4]["endpoint_outages"].append(
+            {"kind": "source_outage", "assertion_id": "a-to-d"}),
+        lambda d: d["assertions"][5]["findings"][0].update(source="b"),
+        lambda d: d["events"][0].update(at_ns=1),
+        lambda d: d["resilience"]["excluded_components"].append(
+            {"kind": "router", "target": "a", "reason": "already_down"}),
+    ):
+        malformed(document, mutate)
+
+    # One unavailable source, two excluded links, and a surviving requirement
+    # that fails when either remaining link goes down.
+    degraded = json.loads(cli(binary, "validate", diamond, "--normalized"))
+    degraded["routers"][1]["initial_state"] = "down"
+    degraded["assertions"].append({**degraded["assertions"][0], "id": "b-to-d", "source": "b"})
+    source = write_json(directory / "degraded.json", degraded)
+    cli(binary, "n-1", source, "--out", directory / "degraded", code=1)
+    saved = directory / "degraded/result.json"
+    failures = json.loads(saved.read_text())
+    first = failures["resilience"]["cases"][0]
+    assert first["failed_requirements"] == ["a-to-d"] and first["preexisting_failures"] == ["b-to-d"]
+    assert "network" in cli(binary, "explain", saved, "--assertion", "a-to-d", code=1)
+    assert json.loads(cli(binary, "summary", saved))["status"] == "fail"
+    for key in ("failed_requirements", "preexisting_failures"):
+        malformed(failures, lambda d: d["resilience"]["cases"][0][key].clear())
+    malformed(failures, lambda d: d["resilience"]["baseline_failed_requirements"].clear())
+    malformed(failures, lambda d: d["resilience"]["excluded_components"].clear())
+
+    for completed in (0, 1, 6):
+        partial = copy.deepcopy(document)
+        cases = max(0, completed - 1)
+        partial.update(status="incomplete", incomplete_reason="test budget reached",
+                       completed_snapshots=completed, requested_snapshots=len(document["snapshots"]))
+        del partial["snapshots"][completed:], partial["assertions"][completed:], partial["events"][cases:]
+        del partial["resilience"]["cases"][cases:]
+        partial["resilience"]["completed_cases"] = cases
+        rehash(partial)
+        write_json(path, partial)
+        assert len(json.loads(cli(binary, "summary", path, code=3))["timeline"]) == cases
+        assert "test budget reached" in cli(binary, "explain", path, "--assertion", "a-to-d", code=3)
+        comparison = cli(binary, "compare", replay, path, code=3)
+        assert bool(comparison) == bool(completed)
+        if cases:
+            malformed(partial, lambda d: swap_targets(d, 0))
 
 
 if __name__ == "__main__":

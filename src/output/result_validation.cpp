@@ -1,0 +1,457 @@
+#include "result_document.hpp"
+#include "routeproof/input/scenario_loader.hpp"
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <set>
+#include <string>
+#include <tuple>
+#include <vector>
+
+namespace routeproof::output::detail {
+using Json = nlohmann::json;
+using Text = std::string_view;
+using input::InputError;
+
+int status_code(Text status) {
+    if (status == "pass") { return 0; }
+    if (status == "fail") { return 1; }
+    if (status == "incomplete") { return 3; }
+    throw InputError("invalid result status");
+}
+
+Text field(const Json& value, const char* key) {
+    return value.at(key).get_ref<const std::string&>();
+}
+
+const Json& array(const Json& value, const char* key) {
+    const auto& items = value.at(key);
+    if (!items.is_array()) { throw InputError(std::string(key) + " must be an array"); }
+    return items;
+}
+
+Routes index_routes(const Json& snapshot) {
+    Routes routes;
+    for (const auto& route : array(snapshot, "routes")) {
+        const RouteKey key{field(route, "router"), field(route, "prefix")};
+        if (!routes.emplace(key, &route).second) {
+            throw InputError("duplicate router/prefix route in snapshot");
+        }
+    }
+    return routes;
+}
+
+static Hop hop_key(const Json& hop) {
+    if (hop.size() != 3) { throw InputError("invalid next hop"); }
+    return {field(hop, "neighbor"), field(hop, "link"), field(hop, "interface")};
+}
+
+Hops index_hops(const Json& rows) {
+    Hops hops;
+    for (const auto& row : rows) { hops.emplace_hint(hops.end(), hop_key(row)); }
+    return hops;
+}
+
+namespace {
+constexpr auto routers = "available_routers";
+constexpr auto links = "administratively_up_links";
+
+std::uint64_t count(const Json& object, const char* key) {
+    const auto& value = object.at(key);
+    if (!value.is_number_unsigned()) { throw InputError(std::string(key) + " must be a nonnegative integer"); }
+    return value.get<std::uint64_t>();
+}
+
+void validate_coverage(const Json& result, bool incomplete) {
+    const auto size = result.at("snapshots").size();
+    const auto events = array(result, "events").size();
+    if (events != (size ? size - 1 : 0)) { throw InputError("result event count mismatch"); }
+    if (incomplete) {
+        const auto requested = count(result, "requested_snapshots");
+        if (field(result, "incomplete_reason").empty() || count(result, "completed_snapshots") != size ||
+            requested == 0 || requested < size) {
+            throw InputError("incomplete result reason/coverage mismatch");
+        }
+    } else if (!size) { throw InputError("complete result must contain a snapshot"); }
+
+    if (result.contains("resilience")) {
+        const auto& sweep = result.at("resilience");
+        const auto requested = count(sweep, "requested_cases");
+        if (array(sweep, "cases").size() != events || count(sweep, "completed_cases") != events ||
+            events > requested || (!incomplete && events != requested) ||
+            (incomplete && count(result, "requested_snapshots") - 1 != requested) ||
+            sweep.at("redundancy_definition") != "ecmp_first_hops") {
+            throw InputError("N-1 coverage mismatch");
+        }
+    }
+}
+
+// Library topologies retain index order, which need not be lexical. Sort
+// borrowed views for random-access searches, preserving the saved plan order.
+using Ids = std::vector<Text>;
+
+Ids index_ids(const Json& ids) {
+    Ids index;
+    index.reserve(ids.size());
+    for (const auto& id : ids) { index.push_back(id.get_ref<const std::string&>()); }
+    if (!std::ranges::is_sorted(index)) { std::ranges::sort(index); }
+    if ((!index.empty() && index.front().empty()) || std::ranges::adjacent_find(index) != index.end()) {
+        throw InputError("empty or duplicate physical component ID");
+    }
+    return index;
+}
+
+struct SnapshotIndex {
+    explicit SnapshotIndex(const Json& snapshot)
+        : available(index_ids(array(snapshot, routers))), up_links(index_ids(array(snapshot, links))),
+          document(snapshot) {}
+
+    Ids available, up_links;
+
+    const Json* find_route(Text router, Text prefix) {
+        if (!routes) { routes = index_routes(document); }
+        const auto row = routes->find({router, prefix});
+        return row == routes->end() ? nullptr : row->second;
+    }
+
+    bool has_hop(const Json& route, const Json& hop) {
+        // Build only the sets visited by witnesses, once per route per snapshot.
+        auto [it, inserted] = hops.try_emplace(&route);
+        if (inserted) { it->second = index_hops(array(route, "next_hops")); }
+        return it->second.contains(hop_key(hop));
+    }
+
+private:
+    const Json& document;
+    std::optional<Routes> routes;
+    std::map<const Json*, Hops> hops;
+};
+
+Text removed_id(const Json& larger, const Json& smaller) {
+    if (larger.size() != smaller.size() + 1) { throw InputError("expected one physical state change"); }
+    const auto [removed, next] = std::mismatch(larger.begin(), larger.end(), smaller.begin(), smaller.end());
+    if (!std::equal(removed + 1, larger.end(), next, smaller.end())) {
+        throw InputError("unexpected additional physical state change");
+    }
+    return removed->get_ref<const std::string&>();
+}
+
+Text validate_change(const Json& before, const Json& after, const Json& event) {
+    const auto type = field(event, "type");
+    const bool link = type == "link_down" || type == "link_up";
+    if (!link && type != "router_down" && type != "router_up") { throw InputError("invalid event type"); }
+    if (event.at("disposition") == "noop") {
+        if (before.at("sha256") != after.at("sha256")) { throw InputError("no-op changed snapshot"); }
+        return {};
+    }
+    const auto unchanged = link ? routers : links;
+    if (event.at("disposition") != "applied" || before.at(unchanged) != after.at(unchanged)) {
+        throw InputError("event disposition/physical state mismatch");
+    }
+    const auto changed = link ? links : routers;
+    const auto& old_ids = array(before, changed);
+    const auto& new_ids = array(after, changed);
+    return type.ends_with("_down") ? removed_id(old_ids, new_ids) : removed_id(new_ids, old_ids);
+}
+
+// A partial sweep retains a prefix of the plan. Administratively up links
+// with unavailable endpoints are the only up components omitted from it.
+void validate_plan(const Json& baseline, const SnapshotIndex& index, const Json& sweep) {
+    std::set<std::pair<Text, Text>> excluded;
+    for (const auto& item : array(sweep, "excluded_components")) {
+        const auto kind = field(item, "kind");
+        const auto target = field(item, "target");
+        const bool up = std::ranges::binary_search(kind == "link" ? index.up_links : index.available, target);
+        if ((kind != "link" && kind != "router") || (up && kind == "router") ||
+            item.at("reason") != (up ? "endpoint_unavailable" : "already_down") ||
+            !excluded.emplace(kind, target).second) {
+            throw InputError("invalid N-1 exclusion");
+        }
+    }
+    const auto& cases = sweep.at("cases");
+    std::size_t requested = 0;
+    auto expect = [&](Text kind, const Json& target) {
+        if (requested < cases.size()) {
+            const auto& failure = cases[requested].at("failure");
+            if (failure.at("kind") != kind || failure.at("target") != target) {
+                throw InputError("N-1 failure plan mismatch");
+            }
+        }
+        ++requested;
+    };
+    for (const auto& id : baseline.at(links)) {
+        if (!excluded.contains({"link", id.get_ref<const std::string&>()})) { expect("link", id); }
+    }
+    for (const auto& id : baseline.at(routers)) { expect("router", id); }
+    if (requested != count(sweep, "requested_cases")) { throw InputError("N-1 requested case count mismatch"); }
+}
+
+void validate_timeline(const Json& result) {
+    const auto& snapshots = result.at("snapshots");
+    const bool sweep = result.contains("resilience");
+    std::set<Text> event_ids;
+    std::uint64_t last_sequence = 0, last_time = 0;
+    for (std::size_t i = 0; i < snapshots.size(); ++i) {
+        const auto& snapshot = snapshots[i];
+        const auto& routes = array(snapshot, "routes");
+        if (i == 0) {
+            if (snapshot.at("id") != "baseline" || !snapshot.at("event_id").is_null() ||
+                !snapshot.at("sequence").is_null()) { throw InputError("invalid baseline identity"); }
+            continue;
+        }
+        const auto& event = result.at("events").at(i - 1);
+        const auto sequence = count(event, "sequence");
+        const auto time = count(event, "at_ns");
+        const auto id = field(event, "id");
+        constexpr auto maximum = std::numeric_limits<std::int64_t>::max();
+        if (id.empty() || !event_ids.insert(id).second || sequence <= last_sequence || sequence > maximum ||
+            time < last_time || time > maximum || snapshot.at("id") != "event-" + std::to_string(sequence) ||
+            snapshot.at("event_id") != event.at("id") || count(snapshot, "sequence") != sequence ||
+            snapshot.at("sha256") != event.at("snapshot_sha256")) {
+            throw InputError("event/snapshot identity or order mismatch");
+        }
+        last_sequence = sequence;
+        last_time = time;
+        std::size_t hops = 0;
+        for (const auto& route : routes) { hops += array(route, "next_hops").size(); }
+        if (count(event, "route_entries") != routes.size() || count(event, "next_hop_references") != hops) {
+            throw InputError("event route counts mismatch");
+        }
+        const auto changed = validate_change(snapshots[sweep ? 0 : i - 1], snapshot, event);
+        if (sweep) {
+            const auto& entry = result.at("resilience").at("cases").at(i - 1);
+            const auto& failure = entry.at("failure");
+            const auto type = failure.at("kind") == "link" ? "link_down" : "router_down";
+            if (sequence != i || time != 0 || id != "n-1-" + std::to_string(i) ||
+                entry.at("snapshot_id") != snapshot.at("id") || event.at("type") != type ||
+                changed.empty() || field(failure, "target") != changed) {
+                throw InputError("N-1 failure/snapshot mismatch");
+            }
+        }
+    }
+}
+
+void validate_partition(const Json& finding, const SnapshotIndex& index) {
+    const auto component = index_ids(array(finding, "reachable_component"));
+    for (const auto router : component) {
+        if (!std::ranges::binary_search(index.available, router)) { throw InputError("unavailable router in component"); }
+    }
+    for (const auto& step : finding.at("path")) {
+        if (!std::ranges::binary_search(component, field(step, "router"))) {
+            throw InputError("path outside reachable component");
+        }
+    }
+    const auto origin = field(finding, "destination_origin");
+    const bool separated = !std::ranges::binary_search(component, origin);
+    if (finding.contains("unreachable_origin") != separated ||
+        (finding.contains("unreachable_origin") && finding.at("unreachable_origin") != origin)) {
+        throw InputError("unreachable origin mismatch");
+    }
+    std::set<std::pair<Text, Text>> seen;
+    for (const auto& item : array(finding, "frontier")) {
+        const auto kind = field(item, "kind");
+        if (kind == "link") {
+            const bool up = std::ranges::binary_search(index.up_links, field(item, "link"));
+            if (item.at("state") != (up ? "endpoint_unavailable" : "administratively_down") ||
+                !seen.emplace(kind, field(item, "link")).second) { throw InputError("invalid frontier link"); }
+        } else if (kind != "router" || item.at("state") != "unavailable" ||
+                   std::ranges::binary_search(index.available, field(item, "router")) ||
+                   !seen.emplace(kind, field(item, "router")).second) {
+            throw InputError("invalid frontier router");
+        }
+    }
+}
+
+// Check only evidence retained in v1. Link endpoints and the complete physical
+// boundary require the original topology and are verified during simulation.
+void validate_witness(const Json& finding, SnapshotIndex& index) {
+    const auto& path = array(finding, "path");
+    const auto kind = field(finding, "kind");
+    const auto origin = field(finding, "destination_origin");
+    const bool source_up = std::ranges::binary_search(index.available, field(finding, "source"));
+    const bool origin_up = std::ranges::binary_search(index.available, origin);
+    if (path.empty() || path.front().at("router") != finding.at("source") ||
+        finding.at("ecmp_quantifier") != "all" || finding.at("terminal_reason") != kind ||
+        (kind == "source_down") != !source_up || (kind == "destination_down") != (source_up && !origin_up) ||
+        ((!source_up || !origin_up) && path.size() != 1)) {
+        throw InputError("finding path/source/endpoint mismatch");
+    }
+    if (kind == "loop") {
+        const auto entry = count(finding, "cycle_entry");
+        if (entry >= path.size() - 1 || path[entry].at("router") != path.back().at("router")) {
+            throw InputError("invalid witness cycle");
+        }
+    } else if (finding.contains("cycle_entry")) { throw InputError("unexpected witness cycle"); }
+
+    const auto prefix = field(finding, "destination_prefix");
+    for (std::size_t i = 0; i < path.size(); ++i) {
+        const auto& step = path[i];
+        const auto router = field(step, "router");
+        const auto* route = index.find_route(router, prefix);
+        const auto& decision = step.at("route_decision");
+        if (route ? (route->at("origin") != origin || decision.at("kind") != route->at("kind") ||
+                     decision.at("metric") != route->at("metric"))
+                  : (decision.at("kind") != "absent" || decision.contains("metric"))) {
+            throw InputError("witness route decision mismatch");
+        }
+        const bool last = i + 1 == path.size();
+        const auto& hop = step.at("next_hop");
+        if (hop.contains("action")) {
+            if (!last || hop.size() != 1 || hop.at("action") != kind || kind == "link_down" ||
+                kind == "next_hop_down" || (kind == "no_route" && route)) {
+                throw InputError("invalid witness terminal action");
+            }
+            continue;
+        }
+        if (!route || !std::ranges::binary_search(index.available, router)) {
+            throw InputError("invalid forwarding router");
+        }
+        if (!index.has_hop(*route, hop)) { throw InputError("witness next hop missing from route"); }
+        const bool link_up = std::ranges::binary_search(index.up_links, field(hop, "link"));
+        const bool neighbor_up = std::ranges::binary_search(index.available, field(hop, "neighbor"));
+        if ((!last || kind != "incomplete") &&
+            hop.at("interface") != hop.at("link").get<std::string>() + "@" + std::string(router)) {
+            throw InputError("invalid witness interface");
+        }
+        if (last) {
+            // A failed edge terminates at its outgoing interface, without a successor.
+            if (kind != "incomplete" && !((kind == "link_down" && !link_up) ||
+                (kind == "next_hop_down" && link_up && !neighbor_up))) {
+                throw InputError("invalid witness terminal edge");
+            }
+        } else if (!link_up || !neighbor_up || hop.at("neighbor") != path[i + 1].at("router")) {
+            throw InputError("invalid witness path transition");
+        }
+    }
+    if (kind == "no_route") { validate_partition(finding, index); }
+    else if (finding.contains("reachable_component") || finding.contains("unreachable_origin") ||
+             finding.contains("frontier")) { throw InputError("unexpected partition evidence"); }
+}
+
+using Scopes = std::map<Text, Text>;
+
+Scopes reported_failures(const Json& sweep, std::size_t index) {
+    Scopes scopes;
+    auto add = [&](Text id, Text scope) {
+        if (!scopes.emplace(id, scope).second) { throw InputError("duplicate N-1 requirement outcome"); }
+    };
+    if (index == 0) {
+        for (const auto& id : array(sweep, "baseline_failed_requirements")) {
+            add(id.get_ref<const std::string&>(), "baseline");
+        }
+    } else {
+        const auto& entry = sweep.at("cases").at(index - 1);
+        for (const auto& id : array(entry, "failed_requirements")) { add(id.get_ref<const std::string&>(), "network"); }
+        for (const auto& id : array(entry, "preexisting_failures")) { add(id.get_ref<const std::string&>(), "baseline"); }
+        for (const auto& outage : array(entry, "endpoint_outages")) {
+            const auto kind = field(outage, "kind");
+            if (kind != "source_outage" && kind != "destination_outage") { throw InputError("invalid endpoint outage"); }
+            add(field(outage, "assertion_id"), kind);
+        }
+    }
+    return scopes;
+}
+
+Text failure_scope(const Json& record, const Json* failure, const Scopes& baseline) {
+    const auto& findings = record.at("findings");
+    if (findings.empty()) { return "none"; }
+    if (!failure) { return "baseline"; }
+    if (failure->at("kind") == "router") {
+        const auto& finding = findings.front();
+        const auto& target = failure->at("target");
+        if (finding.at("kind") == "source_down" && finding.at("source") == target) { return "source_outage"; }
+        if (finding.at("kind") == "destination_down" && finding.at("destination_origin") == target) {
+            return "destination_outage";
+        }
+    }
+    return baseline.contains(field(record, "assertion_id")) ? "baseline" : "network";
+}
+
+using Endpoints = std::map<Text, std::tuple<Text, Text, Text, Text>>;
+
+int validate_record(const Json& result, const Json& snapshot, const Json& record,
+                    SnapshotIndex& index, Endpoints& endpoints) {
+    if (record.at("snapshot_sha256") != snapshot.at("sha256")) {
+        throw InputError("assertion snapshot reference mismatch");
+    }
+    int status = 0;
+    for (const auto& finding : array(record, "findings")) {
+        const auto kind = field(finding, "kind");
+        if (kind != "source_down" && kind != "destination_down" && kind != "no_route" &&
+            kind != "link_down" && kind != "next_hop_down" && kind != "loop" && kind != "incomplete") {
+            throw InputError("unsupported finding kind");
+        }
+        if (finding.at("assertion_id") != record.at("assertion_id") ||
+            finding.at("snapshot_sha256") != snapshot.at("sha256") ||
+            finding.at("scenario_sha256") != result.at("scenario_sha256") ||
+            finding.at("event_id") != snapshot.at("event_id") ||
+            finding.at("sequence") != snapshot.at("sequence")) {
+            throw InputError("finding assertion/snapshot/scenario/event reference mismatch");
+        }
+        const auto identity = std::tuple{field(finding, "source"), field(finding, "destination"),
+                                         field(finding, "destination_prefix"), field(finding, "destination_origin")};
+        const auto [it, inserted] = endpoints.emplace(field(record, "assertion_id"), identity);
+        if (!inserted && it->second != identity) { throw InputError("assertion endpoints differ across findings"); }
+        validate_witness(finding, index);
+        status = std::max(status, kind == "incomplete" ? 3 : 1);
+    }
+    if (status != status_code(field(record, "status"))) { throw InputError("assertion status/findings mismatch"); }
+    return status;
+}
+}  // namespace
+
+void validate_result(const Json& result) {
+    const auto exit_code = status_code(field(result, "status"));
+    validate_coverage(result, exit_code == 3);
+    validate_timeline(result);
+
+    const auto& snapshots = result.at("snapshots");
+    std::map<Text, std::vector<const Json*>> records;
+    for (const auto& record : result.at("assertions")) {
+        records[field(record, "snapshot_id")].push_back(&record);
+    }
+    const auto* sweep = result.contains("resilience") ? &result.at("resilience") : nullptr;
+    Scopes baseline;
+    if (sweep && snapshots.empty() && !reported_failures(*sweep, 0).empty()) {
+        throw InputError("N-1 baseline failures without a baseline");
+    }
+    Endpoints endpoints;
+    std::set<Text> baseline_ids;
+    int status = 0;
+    for (std::size_t i = 0; i < snapshots.size(); ++i) {
+        const auto& snapshot = snapshots[i];
+        const auto id = field(snapshot, "id");
+        const auto* failure = sweep && i ? &sweep->at("cases").at(i - 1).at("failure") : nullptr;
+        SnapshotIndex index(snapshot);
+        if (sweep && i == 0) { validate_plan(snapshot, index, *sweep); }
+        std::set<Text> ids;
+        Scopes observed;
+        for (const auto* record : records[id]) {
+            const auto assertion = field(*record, "assertion_id");
+            if (!ids.insert(assertion).second) { throw InputError("duplicate assertion in snapshot"); }
+            const auto outcome = validate_record(result, snapshot, *record, index, endpoints);
+            if (sweep) {
+                const auto scope = failure_scope(*record, failure, baseline);
+                if (field(*record, "failure_scope") != scope) { throw InputError("N-1 assertion scope mismatch"); }
+                if (scope != "none") { observed.emplace(assertion, scope); }
+                if (scope == "source_outage" || scope == "destination_outage") {
+                    if (record->at("findings").size() != 1) { throw InputError("N-1 endpoint outage mismatch"); }
+                    continue;
+                }
+            } else if (record->contains("failure_scope")) { throw InputError("unexpected assertion failure scope"); }
+            status = std::max(status, outcome);
+        }
+        records.erase(id);
+        if (sweep && observed != reported_failures(*sweep, i)) { throw InputError("N-1 requirement summary mismatch"); }
+        if (i == 0) {
+            baseline = std::move(observed);
+            baseline_ids = std::move(ids);
+        } else if (ids != baseline_ids) { throw InputError("assertion coverage differs across snapshots"); }
+    }
+    if (!records.empty()) { throw InputError("unknown assertion snapshot"); }
+    if (exit_code != 3 && exit_code != status) { throw InputError("result status/assertion outcomes mismatch"); }
+}
+}  // namespace routeproof::output::detail
