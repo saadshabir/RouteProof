@@ -25,71 +25,13 @@ using detail::Hop;
 using detail::Hops;
 using detail::index_hops;
 using detail::index_routes;
-using Assertions = std::map<Text, const Json*>;
+using detail::Snapshot;
+using detail::ResultDocument;
 
 constexpr std::array route_categories{
     "added_routes", "withdrawn_routes", "metric_changes", "ecmp_changes", "route_attribute_changes"
 };
 enum RouteChange { added, withdrawn, metric, ecmp, attributes };
-
-struct Snapshot {
-    const Json* document;
-    Assertions assertions;
-};
-
-struct Run {
-    const Json& document;
-    std::vector<Snapshot> snapshots;
-    std::map<Text, std::size_t> indices;
-
-    explicit Run(const Json& result) : document(result) {
-        for (const auto& snapshot : array(result, "snapshots")) {
-            if (!indices.emplace(field(snapshot, "id"), snapshots.size()).second) {
-                throw input::InputError("duplicate snapshot ID");
-            }
-            snapshots.push_back({&snapshot, {}});
-        }
-        for (const auto& record : array(result, "assertions")) {
-            auto& assertions = snapshots.at(indices.at(field(record, "snapshot_id"))).assertions;
-            assertions.emplace(field(record, "assertion_id"), &record);
-        }
-    }
-
-    const Snapshot& select(Text id) const {
-        const auto it = indices.find(id);
-        if (it == indices.end()) {
-            if (incomplete()) {
-                throw spf::ResourceLimit("snapshot " + std::string(id) + " unavailable in incomplete result: " +
-                    std::string(field(document, "incomplete_reason")));
-            }
-            throw input::InputError("unknown snapshot ID: " + std::string(id));
-        }
-        return snapshots[it->second];
-    }
-
-    Json identity() const {
-        Json value{{"scenario_name", document.at("scenario_name")}, {"scenario_sha256", document.at("scenario_sha256")},
-            {"assertions_sha256", document.at("assertions_sha256")},
-            {"result_sha256", document.at("canonical_sha256")}, {"status", document.at("status")},
-            {"analysis_mode", document.value("analysis_mode", "replay")},
-            {"completed_snapshots", snapshots.size()},
-            {"requested_snapshots", document.value("requested_snapshots", snapshots.size())}};
-        if (document.contains("incomplete_reason")) { value["incomplete_reason"] = document.at("incomplete_reason"); }
-        return value;
-    }
-
-    Json selection(const Snapshot& snapshot) const {
-        auto value = identity();
-        value["run_status"] = value.at("status");
-        value.erase("status");
-        value["snapshot_id"] = snapshot.document->at("id");
-        value["snapshot_sha256"] = snapshot.document->at("sha256");
-        value["event_id"] = snapshot.document->at("event_id");
-        return value;
-    }
-
-    bool incomplete() const { return document.at("status") == "incomplete"; }
-};
 
 template<typename Map, typename Visit>
 void visit_union(const Map& before, const Map& after, Visit visit) {
@@ -244,8 +186,9 @@ AssertionChanges compare_assertions(const Snapshot& before, const Snapshot& afte
     return changes;
 }
 
-Json load(const std::filesystem::path& path, bool scenarios) {
-    return scenarios ? Json::parse(simulate(input::load_scenario(path)).json) : detail::read_result(path);
+ResultDocument load(const std::filesystem::path& path, bool scenarios) {
+    if (scenarios) { return ResultDocument(Json::parse(simulate(input::load_scenario(path)).json)); }
+    return detail::read_result(path);
 }
 
 Report finish(const Json& report, bool incomplete) {
@@ -260,7 +203,7 @@ struct AssertionImpact {
     std::size_t failed{}, incomplete{};
 };
 
-Json timeline_event(const Run& run, std::size_t index, bool sweep) {
+Json timeline_event(const ResultDocument& run, std::size_t index, bool sweep) {
     const auto& event = run.document.at("events").at(index - 1);
     Json identity{{"id", event.at("id")}, {"type", event.at("type")}, {"sequence", event.at("sequence")},
         {"at_ns", event.at("at_ns")}, {"disposition", event.at("disposition")}};
@@ -269,13 +212,45 @@ Json timeline_event(const Run& run, std::size_t index, bool sweep) {
 }
 }  // namespace
 
+const Snapshot& detail::ResultDocument::select(Text id) const {
+    for (const auto& snapshot : snapshots) {
+        if (field(*snapshot.document, "id") == id) { return snapshot; }
+    }
+    if (incomplete()) {
+        throw spf::ResourceLimit("snapshot " + std::string(id) + " unavailable in incomplete result: " +
+            std::string(field(document, "incomplete_reason")));
+    }
+    throw input::InputError("unknown snapshot ID: " + std::string(id));
+}
+
+Json detail::ResultDocument::identity() const {
+    Json value{{"scenario_name", document.at("scenario_name")}, {"scenario_sha256", document.at("scenario_sha256")},
+        {"assertions_sha256", document.at("assertions_sha256")},
+        {"result_sha256", document.at("canonical_sha256")}, {"status", document.at("status")},
+        {"analysis_mode", document.value("analysis_mode", "replay")},
+        {"completed_snapshots", snapshots.size()},
+        {"requested_snapshots", document.value("requested_snapshots", snapshots.size())}};
+    if (document.contains("incomplete_reason")) { value["incomplete_reason"] = document.at("incomplete_reason"); }
+    return value;
+}
+
+Json detail::ResultDocument::selection(const Snapshot& snapshot) const {
+    auto value = identity();
+    value["run_status"] = value.at("status");
+    value.erase("status");
+    value["snapshot_id"] = snapshot.document->at("id");
+    value["snapshot_sha256"] = snapshot.document->at("sha256");
+    value["event_id"] = snapshot.document->at("event_id");
+    return value;
+}
+
+bool detail::ResultDocument::incomplete() const { return document.at("status") == "incomplete"; }
+
 Report compare(const std::filesystem::path& before, const std::filesystem::path& after,
                Text from, Text to, bool scenarios) {
     try {
-        const auto first = load(before, scenarios);
-        const auto second = before == after ? std::nullopt : std::optional{load(after, scenarios)};
-        const Run left(first);
-        const auto other = second ? std::optional<Run>{std::in_place, *second} : std::nullopt;
+        const auto left = load(before, scenarios);
+        const auto other = before == after ? std::nullopt : std::optional{load(after, scenarios)};
         const auto& right = other ? *other : left;
         const auto& old_snapshot = left.select(from);
         const auto& new_snapshot = right.select(to);
@@ -283,7 +258,10 @@ Report compare(const std::filesystem::path& before, const std::filesystem::path&
             {"before", left.selection(old_snapshot)}, {"after", right.selection(new_snapshot)}};
         RouteImpact impact;
         RouteBudget budget;
-        compare_routes(index_routes(*old_snapshot.document), index_routes(*new_snapshot.document), budget, impact, &report);
+        const auto old_routes = index_routes(*old_snapshot.document);
+        const auto new_routes = &old_snapshot == &new_snapshot ? std::nullopt
+            : std::optional{index_routes(*new_snapshot.document)};
+        compare_routes(old_routes, new_routes ? *new_routes : old_routes, budget, impact, &report);
         report["route_counts"] = impact.count_json();
         auto changes = compare_assertions(old_snapshot, new_snapshot, true);
         report["newly_failing_assertions"] = std::move(changes.newly_failing);
@@ -297,9 +275,8 @@ Report compare(const std::filesystem::path& before, const std::filesystem::path&
 
 Report summarize(const std::filesystem::path& file) {
     try {
-        const auto document = detail::read_result(file);
-        const Run run(document);
-        const bool sweep = document.contains("analysis_mode");
+        const auto run = detail::read_result(file);
+        const bool sweep = run.document.contains("analysis_mode");
         Json report = run.identity();
         report.update(Json{{"schema_version", 1}, {"model", model_id}, {"kind", "run_summary"},
             {"comparison_basis", sweep ? "baseline" : "previous_snapshot"}});

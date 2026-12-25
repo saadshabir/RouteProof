@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -33,14 +34,41 @@ const Json& array(const Json& value, const char* key) {
     return items;
 }
 
+// Canonical rows already arrive in key order. Accept reordering in external
+// results, but reject duplicate keys even when separated by other rows.
+template<typename Rows>
+static void order_unique(Rows& rows, const char* duplicate) {
+    const auto key = &Rows::value_type::first;
+    if (!std::ranges::is_sorted(rows, {}, key)) { std::ranges::sort(rows, {}, key); }
+    if (std::ranges::adjacent_find(rows, {}, key) != rows.end()) { throw InputError(duplicate); }
+}
+
+ResultDocument::ResultDocument(Json result) : document(std::move(result)) {
+    std::map<Text, std::size_t> indices;
+    for (const auto& snapshot : array(document, "snapshots")) {
+        if (!indices.emplace(field(snapshot, "id"), snapshots.size()).second) {
+            throw InputError("duplicate snapshot ID");
+        }
+        snapshots.push_back({&snapshot, {}});
+    }
+    for (const auto& record : array(document, "assertions")) {
+        const auto it = indices.find(field(record, "snapshot_id"));
+        if (it == indices.end()) { throw InputError("unknown assertion snapshot"); }
+        snapshots[it->second].assertions.emplace_back(field(record, "assertion_id"), &record);
+    }
+    for (auto& snapshot : snapshots) {
+        order_unique(snapshot.assertions, "duplicate assertion in snapshot");
+    }
+}
+
 Routes index_routes(const Json& snapshot) {
     Routes routes;
-    for (const auto& route : array(snapshot, "routes")) {
-        const RouteKey key{field(route, "router"), field(route, "prefix")};
-        if (!routes.emplace(key, &route).second) {
-            throw InputError("duplicate router/prefix route in snapshot");
-        }
+    const auto& rows = array(snapshot, "routes");
+    routes.reserve(rows.size());
+    for (const auto& route : rows) {
+        routes.emplace_back(RouteKey{field(route, "router"), field(route, "prefix")}, &route);
     }
+    order_unique(routes, "duplicate router/prefix route in snapshot");
     return routes;
 }
 
@@ -113,8 +141,9 @@ struct SnapshotIndex {
 
     const Json* find_route(Text router, Text prefix) {
         if (!routes) { routes = index_routes(document); }
-        const auto row = routes->find({router, prefix});
-        return row == routes->end() ? nullptr : row->second;
+        const RouteKey key{router, prefix};
+        const auto row = std::ranges::lower_bound(*routes, key, {}, &Routes::value_type::first);
+        return row != routes->end() && row->first == key ? row->second : nullptr;
     }
 
     bool has_hop(const Json& route, const Json& hop) {
@@ -403,35 +432,27 @@ int validate_record(const Json& result, const Json& snapshot, const Json& record
 }
 }  // namespace
 
-void validate_result(const Json& result) {
+void validate_result(const ResultDocument& run) {
+    const auto& result = run.document;
     const auto exit_code = status_code(field(result, "status"));
     validate_coverage(result, exit_code == 3);
     validate_timeline(result);
 
-    const auto& snapshots = result.at("snapshots");
-    std::map<Text, std::vector<const Json*>> records;
-    for (const auto& record : result.at("assertions")) {
-        records[field(record, "snapshot_id")].push_back(&record);
-    }
+    const auto& snapshots = run.snapshots;
     const auto* sweep = result.contains("resilience") ? &result.at("resilience") : nullptr;
     Scopes baseline;
     if (sweep && snapshots.empty() && !reported_failures(*sweep, 0).empty()) {
         throw InputError("N-1 baseline failures without a baseline");
     }
     Endpoints endpoints;
-    std::set<Text> baseline_ids;
     int status = 0;
     for (std::size_t i = 0; i < snapshots.size(); ++i) {
-        const auto& snapshot = snapshots[i];
-        const auto id = field(snapshot, "id");
+        const auto& snapshot = *snapshots[i].document;
         const auto* failure = sweep && i ? &sweep->at("cases").at(i - 1).at("failure") : nullptr;
         SnapshotIndex index(snapshot);
         if (sweep && i == 0) { validate_plan(snapshot, index, *sweep); }
-        std::set<Text> ids;
         Scopes observed;
-        for (const auto* record : records[id]) {
-            const auto assertion = field(*record, "assertion_id");
-            if (!ids.insert(assertion).second) { throw InputError("duplicate assertion in snapshot"); }
+        for (const auto& [assertion, record] : snapshots[i].assertions) {
             const auto outcome = validate_record(result, snapshot, *record, index, endpoints);
             if (sweep) {
                 const auto scope = failure_scope(*record, failure, baseline);
@@ -444,14 +465,13 @@ void validate_result(const Json& result) {
             } else if (record->contains("failure_scope")) { throw InputError("unexpected assertion failure scope"); }
             status = std::max(status, outcome);
         }
-        records.erase(id);
         if (sweep && observed != reported_failures(*sweep, i)) { throw InputError("N-1 requirement summary mismatch"); }
-        if (i == 0) {
-            baseline = std::move(observed);
-            baseline_ids = std::move(ids);
-        } else if (ids != baseline_ids) { throw InputError("assertion coverage differs across snapshots"); }
+        if (i == 0) { baseline = std::move(observed); }
+        else if (!std::ranges::equal(snapshots.front().assertions, snapshots[i].assertions,
+                                     [](const auto& a, const auto& b) { return a.first == b.first; })) {
+            throw InputError("assertion coverage differs across snapshots");
+        }
     }
-    if (!records.empty()) { throw InputError("unknown assertion snapshot"); }
     if (exit_code != 3 && exit_code != status) { throw InputError("result status/assertion outcomes mismatch"); }
 }
 }  // namespace routeproof::output::detail

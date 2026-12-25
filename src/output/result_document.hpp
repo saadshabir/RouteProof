@@ -1,22 +1,46 @@
 #pragma once
 
 #include <filesystem>
-#include <map>
-#include <nlohmann/json_fwd.hpp>
+#include <nlohmann/json.hpp>
 #include <set>
+#include <string>
 #include <string_view>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 namespace routeproof::output::detail {
-// Shared bounded read and digest/reference verification for result consumers.
-[[nodiscard]] nlohmann::json read_result(const std::filesystem::path&);
-void validate_result(const nlohmann::json&);
+struct Snapshot {
+    const nlohmann::json* document;
+    std::vector<std::pair<std::string_view, const nlohmann::json*>> assertions;
+};
+
+// Snapshot views borrow the owned JSON. Moving it transfers the underlying
+// containers intact, but a copy would leave pointers into another document.
+struct ResultDocument {
+    explicit ResultDocument(nlohmann::json result);
+    ResultDocument(ResultDocument&&) = default;
+    ResultDocument(const ResultDocument&) = delete;
+
+    nlohmann::json document;
+    std::vector<Snapshot> snapshots;
+
+    const Snapshot& select(std::string_view id) const;
+    bool incomplete() const;
+    nlohmann::json identity() const;
+    nlohmann::json selection(const Snapshot&) const;
+};
+
+std::string digest(const nlohmann::json&);
+std::string digest_with_array(const nlohmann::json&, std::string_view field, std::string_view array,
+                              std::string& surrounding_fields);
+[[nodiscard]] ResultDocument read_result(const std::filesystem::path&);
+void validate_result(const ResultDocument&);
 int status_code(std::string_view status);
 
 // Views and route pointers borrow the immutable result document.
 using RouteKey = std::pair<std::string_view, std::string_view>;
-using Routes = std::map<RouteKey, const nlohmann::json*>;
+using Routes = std::vector<std::pair<RouteKey, const nlohmann::json*>>;
 Routes index_routes(const nlohmann::json& snapshot);
 using Hop = std::tuple<std::string_view, std::string_view, std::string_view>;
 using Hops = std::set<Hop>;
