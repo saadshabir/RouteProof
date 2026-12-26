@@ -24,7 +24,6 @@ using detail::field;
 using detail::Hop;
 using detail::Hops;
 using detail::index_hops;
-using detail::index_routes;
 using detail::Snapshot;
 using detail::ResultDocument;
 
@@ -258,10 +257,7 @@ Report compare(const std::filesystem::path& before, const std::filesystem::path&
             {"before", left.selection(old_snapshot)}, {"after", right.selection(new_snapshot)}};
         RouteImpact impact;
         RouteBudget budget;
-        const auto old_routes = index_routes(*old_snapshot.document);
-        const auto new_routes = &old_snapshot == &new_snapshot ? std::nullopt
-            : std::optional{index_routes(*new_snapshot.document)};
-        compare_routes(old_routes, new_routes ? *new_routes : old_routes, budget, impact, &report);
+        compare_routes(old_snapshot.routes, new_snapshot.routes, budget, impact, &report);
         report["route_counts"] = impact.count_json();
         auto changes = compare_assertions(old_snapshot, new_snapshot, true);
         report["newly_failing_assertions"] = std::move(changes.newly_failing);
@@ -287,7 +283,6 @@ Report summarize(const std::filesystem::path& file) {
         std::size_t regressions = 0, recoveries = 0;
         RouteImpact total;
         RouteBudget budget;
-        Routes reference;
         for (std::size_t i = 0; i < run.snapshots.size(); ++i) {
             const auto& snapshot = run.snapshots[i];
             const auto snapshot_id = field(*snapshot.document, "id");
@@ -306,12 +301,11 @@ Report summarize(const std::filesystem::path& file) {
                     ++impact.incomplete;
                 }
             }
-            auto current = index_routes(*snapshot.document);
             if (i != 0) {
                 const auto& previous = run.snapshots[sweep ? 0 : i - 1];
                 auto event = timeline_event(run, i, sweep);
                 RouteImpact impact;
-                compare_routes(reference, current, budget, impact);
+                compare_routes(previous.routes, snapshot.routes, budget, impact);
                 total.accumulate(impact);
                 auto changes = compare_assertions(previous, snapshot, false);
                 regressions += changes.newly_failing.size();
@@ -322,7 +316,6 @@ Report summarize(const std::filesystem::path& file) {
                     {"recovered_assertions", std::move(changes.recovered)},
                     {"other_assertion_changes", std::move(changes.other)}});
             }
-            if (!sweep || i == 0) { reference = std::move(current); }
         }
         report["route_counts"] = total.count_json();
         report["affected_routers"] = total.routers;

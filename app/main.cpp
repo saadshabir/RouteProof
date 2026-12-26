@@ -2,11 +2,13 @@
 #include "routeproof/version.hpp"
 #include "routeproof/output/baseline.hpp"
 #include "routeproof/output/comparison.hpp"
+#include "routeproof/output/human.hpp"
 #include <chrono>
 #include "routeproof/output/simulation.hpp"
 #include "routeproof/bench/measurement.hpp"
 #include "utf8.hpp"
 #include <filesystem>
+#include <arpa/inet.h>
 #include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
@@ -92,12 +94,14 @@ void print_help(std::ostream& output) {
            << "  validate FILE              Validate and summarize a scenario\n"
            << "  validate FILE --normalized Print canonical normalized scenario JSON\n"
            << "  routes FILE [--timing]      Print baseline routes; optional timing JSON on stderr\n"
+           << "  routes FILE --from ROUTER --to IPv4  Show baseline costs and next-hop choices\n"
            << "  simulate FILE --out DIR    Replay events and check all ECMP branches\n"
            << "  n-1 FILE --out DIR         Test independent link/router failures from baseline\n"
            << "  explain RESULT --assertion ID  Explain recorded failures\n"
+           << "  explain RESULT --first     Diagnose the first issue without an assertion ID\n"
            << "  compare BEFORE AFTER [--from ID] [--to ID] [--scenarios]\n"
            << "                              Compare snapshots (baseline by default)\n"
-           << "  summary RESULT             Summarize all completed snapshots\n";
+           << "  summary RESULT [--human]   Summarize completed snapshots as JSON or readable text\n";
     output << "  bench-sample FILE --out DIR     Instrument one scenario (harness worker)\n"
            << "\nSource benchmark tooling: python3 tools/run.py bench --help\n";
 }
@@ -153,6 +157,16 @@ int main(int argc, char* argv[]) {
         std::cerr << "routeproof: bench is source tooling; use python3 tools/run.py bench, or "
                      "python3 tools/bench/run.py --binary /path/to/routeproof\n";
         return 2;
+    }
+    if (argc == 4 && ((command == "explain" && std::string_view{argv[3]} == "--first") ||
+                      (command == "summary" && std::string_view{argv[3]} == "--human"))) {
+        return run_checked("report incomplete", 3, [&] {
+            using routeproof::output::ReportView;
+            const auto report = routeproof::output::describe_result(argv[2],
+                command == "summary" ? ReportView::summary : ReportView::first_failure);
+            std::cout << report.text;
+            return finish_stdout(report.exit_code);
+        });
     }
     if (command == "compare" || command == "summary") {
         const bool compare = command == "compare";
@@ -212,6 +226,9 @@ int main(int argc, char* argv[]) {
             write("run.json", routeproof::output::run_manifest(loaded, result, argv[2], elapsed));
             write("result.json", result.json);
             if (instrument) { write("sample.json", routeproof::bench::sample_manifest(loaded, result, metrics, loaded_rss, elapsed)); }
+            if (!instrument && loaded.topology.scenario.assertions.empty()) {
+                std::cerr << "routeproof: no reachability requirements declared. Inspect route changes separately.\n";
+            }
             if (single_failures) {
                 const auto& summary = result.summary;
                 std::cout << "N-1: " << summary.status << "; "
@@ -229,13 +246,24 @@ int main(int argc, char* argv[]) {
 
     if (command == "routes" || command == "validate") {
         const bool routes = command == "routes";
-        if ((argc != 3 && argc != 4) ||
+        const bool selection = routes && argc == 7 && std::string_view{argv[3]} == "--from" &&
+                               std::string_view{argv[5]} == "--to";
+        if ((argc != 3 && argc != 4 && !selection) ||
             (argc == 4 && std::string_view{argv[3]} != (routes ? "--timing" : "--normalized"))) {
             print_help(std::cerr);
             return 2;
         }
         return run_checked(routes ? "baseline calculation incomplete" : "validation failed", routes ? 3 : 2, [&] {
             const auto loaded = routeproof::input::load_scenario(argv[2]);
+            if (selection) {
+                in_addr address{};
+                if (::inet_pton(AF_INET, argv[6], &address) != 1 ||
+                    routeproof::model::IPv4Address{ntohl(address.s_addr)}.to_string() != argv[6]) {
+                    throw routeproof::input::InputError("expected a canonical IPv4 destination");
+                }
+                std::cout << routeproof::output::describe_route(loaded.topology, argv[4], {ntohl(address.s_addr)});
+                return finish_stdout();
+            }
             if (routes) {
                 const auto state = routeproof::spf::initial_state(loaded.topology);
                 const auto start = std::chrono::steady_clock::now();

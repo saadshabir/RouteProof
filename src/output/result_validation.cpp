@@ -6,7 +6,6 @@
 #include <cstdint>
 #include <limits>
 #include <map>
-#include <optional>
 #include <set>
 #include <string>
 #include <tuple>
@@ -43,13 +42,25 @@ static void order_unique(Rows& rows, const char* duplicate) {
     if (std::ranges::adjacent_find(rows, {}, key) != rows.end()) { throw InputError(duplicate); }
 }
 
+static Routes index_routes(const Json& rows, const char* source) {
+    Routes routes;
+    routes.reserve(rows.size());
+    for (const auto& route : rows) {
+        routes.emplace_back(RouteKey{field(route, source), field(route, "prefix")}, &route);
+    }
+    order_unique(routes, "duplicate router/prefix route");
+    return routes;
+}
+
 ResultDocument::ResultDocument(Json result) : document(std::move(result)) {
     std::map<Text, std::size_t> indices;
     for (const auto& snapshot : array(document, "snapshots")) {
         if (!indices.emplace(field(snapshot, "id"), snapshots.size()).second) {
             throw InputError("duplicate snapshot ID");
         }
-        snapshots.push_back({&snapshot, {}});
+        // Check uniqueness even in snapshots without a witness. All report
+        // views use this index without reordering the hashed JSON.
+        snapshots.push_back({&snapshot, {}, index_routes(array(snapshot, "routes"), "router")});
     }
     for (const auto& record : array(document, "assertions")) {
         const auto it = indices.find(field(record, "snapshot_id"));
@@ -61,15 +72,9 @@ ResultDocument::ResultDocument(Json result) : document(std::move(result)) {
     }
 }
 
-Routes index_routes(const Json& snapshot) {
-    Routes routes;
-    const auto& rows = array(snapshot, "routes");
-    routes.reserve(rows.size());
-    for (const auto& route : rows) {
-        routes.emplace_back(RouteKey{field(route, "router"), field(route, "prefix")}, &route);
-    }
-    order_unique(routes, "duplicate router/prefix route in snapshot");
-    return routes;
+const Json* Snapshot::find_route(RouteKey key) const {
+    const auto row = std::ranges::lower_bound(routes, key, {}, &Routes::value_type::first);
+    return row != routes.end() && row->first == key ? row->second : nullptr;
 }
 
 static Hop hop_key(const Json& hop) {
@@ -133,18 +138,12 @@ Ids index_ids(const Json& ids) {
 }
 
 struct SnapshotIndex {
-    explicit SnapshotIndex(const Json& snapshot)
-        : available(index_ids(array(snapshot, routers))), up_links(index_ids(array(snapshot, links))),
-          document(snapshot) {}
+    explicit SnapshotIndex(const Snapshot& view)
+        : available(index_ids(array(*view.document, routers))), up_links(index_ids(array(*view.document, links))),
+          snapshot(view) {}
 
     Ids available, up_links;
-
-    const Json* find_route(Text router, Text prefix) {
-        if (!routes) { routes = index_routes(document); }
-        const RouteKey key{router, prefix};
-        const auto row = std::ranges::lower_bound(*routes, key, {}, &Routes::value_type::first);
-        return row != routes->end() && row->first == key ? row->second : nullptr;
-    }
+    const Snapshot& snapshot;
 
     bool has_hop(const Json& route, const Json& hop) {
         // Build only the sets visited by witnesses, once per route per snapshot.
@@ -154,8 +153,6 @@ struct SnapshotIndex {
     }
 
 private:
-    const Json& document;
-    std::optional<Routes> routes;
     std::map<const Json*, Hops> hops;
 };
 
@@ -189,6 +186,12 @@ Text validate_change(const Json& before, const Json& after, const Json& event) {
 // A partial sweep retains a prefix of the plan. Administratively up links
 // with unavailable endpoints are the only up components omitted from it.
 void validate_plan(const Json& baseline, const SnapshotIndex& index, const Json& sweep) {
+    for (const auto& [key, route] : index.snapshot.routes) {
+        if (!std::ranges::binary_search(index.available, key.first) ||
+            !std::ranges::binary_search(index.available, field(*route, "origin"))) {
+            throw InputError("unavailable N-1 baseline route endpoint");
+        }
+    }
     std::set<std::pair<Text, Text>> excluded;
     for (const auto& item : array(sweep, "excluded_components")) {
         const auto kind = field(item, "kind");
@@ -218,7 +221,48 @@ void validate_plan(const Json& baseline, const SnapshotIndex& index, const Json&
     if (requested != count(sweep, "requested_cases")) { throw InputError("N-1 requested case count mismatch"); }
 }
 
-void validate_timeline(const Json& result) {
+// Match the two impact lists independently. A withdrawn ECMP route belongs
+// in both lists. Each surviving baseline route must have a row or a loss.
+void validate_route_impacts(const Routes& baseline, const Routes& current, const Json& entry) {
+    const auto& failure = entry.at("failure");
+    const auto down = failure.at("kind") == "router" ? field(failure, "target") : Text{};
+    const auto losses = index_routes(array(entry, "unreachable_routes"), "source");
+    const auto reductions = index_routes(array(entry, "redundancy_reductions"), "source");
+    auto loss = losses.begin(), reduction = reductions.begin(), remaining = current.begin();
+    for (const auto& [key, route] : baseline) {
+        const auto origin = field(*route, "origin");
+        if (key.first == down || origin == down) { continue; }
+        while (remaining != current.end() && remaining->first < key) { ++remaining; }
+        const bool reachable = remaining != current.end() && remaining->first == key;
+        if (reachable && field(*remaining->second, "origin") != origin) {
+            throw InputError("N-1 route origin mismatch");
+        }
+        if (!reachable) {
+            if (loss == losses.end() || loss->first != key || field(*loss->second, "origin") != origin) {
+                throw InputError("N-1 unreachable route mismatch");
+            }
+            ++loss;
+        }
+        const auto before = array(*route, "next_hops").size();
+        const auto after = reachable ? array(*remaining->second, "next_hops").size() : 0;
+        if (before <= 1 || after >= before) { continue; }
+        if (reduction == reductions.end() || reduction->first != key ||
+            field(*reduction->second, "origin") != origin ||
+            count(*reduction->second, "baseline_next_hops") != before ||
+            count(*reduction->second, "remaining_next_hops") != after ||
+            reduction->second->at("reachable") != reachable ||
+            reduction->second->at("redundancy_lost") != (after < 2)) {
+            throw InputError("N-1 ECMP reduction mismatch");
+        }
+        ++reduction;
+    }
+    if (loss != losses.end() || reduction != reductions.end()) {
+        throw InputError("unexpected N-1 route impact");
+    }
+}
+
+void validate_timeline(ResultDocument& run) {
+    const auto& result = run.document;
     const auto& snapshots = result.at("snapshots");
     const bool sweep = result.contains("resilience");
     std::set<Text> event_ids;
@@ -250,6 +294,7 @@ void validate_timeline(const Json& result) {
             throw InputError("event route counts mismatch");
         }
         const auto changed = validate_change(snapshots[sweep ? 0 : i - 1], snapshot, event);
+        run.snapshots[i].changed_component = changed;
         if (sweep) {
             const auto& entry = result.at("resilience").at("cases").at(i - 1);
             const auto& failure = entry.at("failure");
@@ -319,7 +364,7 @@ void validate_witness(const Json& finding, SnapshotIndex& index) {
     for (std::size_t i = 0; i < path.size(); ++i) {
         const auto& step = path[i];
         const auto router = field(step, "router");
-        const auto* route = index.find_route(router, prefix);
+        const auto* route = index.snapshot.find_route({router, prefix});
         const auto& decision = step.at("route_decision");
         if (route ? (route->at("origin") != origin || decision.at("kind") != route->at("kind") ||
                      decision.at("metric") != route->at("metric"))
@@ -432,11 +477,11 @@ int validate_record(const Json& result, const Json& snapshot, const Json& record
 }
 }  // namespace
 
-void validate_result(const ResultDocument& run) {
+void validate_result(ResultDocument& run) {
     const auto& result = run.document;
     const auto exit_code = status_code(field(result, "status"));
     validate_coverage(result, exit_code == 3);
-    validate_timeline(result);
+    validate_timeline(run);
 
     const auto& snapshots = run.snapshots;
     const auto* sweep = result.contains("resilience") ? &result.at("resilience") : nullptr;
@@ -448,9 +493,11 @@ void validate_result(const ResultDocument& run) {
     int status = 0;
     for (std::size_t i = 0; i < snapshots.size(); ++i) {
         const auto& snapshot = *snapshots[i].document;
-        const auto* failure = sweep && i ? &sweep->at("cases").at(i - 1).at("failure") : nullptr;
-        SnapshotIndex index(snapshot);
+        const auto* entry = sweep && i ? &sweep->at("cases").at(i - 1) : nullptr;
+        const auto* failure = entry ? &entry->at("failure") : nullptr;
+        SnapshotIndex index(snapshots[i]);
         if (sweep && i == 0) { validate_plan(snapshot, index, *sweep); }
+        if (entry) { validate_route_impacts(snapshots.front().routes, snapshots[i].routes, *entry); }
         Scopes observed;
         for (const auto& [assertion, record] : snapshots[i].assertions) {
             const auto outcome = validate_record(result, snapshot, *record, index, endpoints);

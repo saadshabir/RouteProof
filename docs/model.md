@@ -54,6 +54,18 @@ The library accepts a `spf::PhysicalState` separately from immutable topology an
 
 `--timing` writes separate stderr JSON with a monotonic `baseline_compute_ns` sample. It includes SPF, ECMP propagation, table construction, and runtime invariant validation; it excludes input parsing, state initialization, and output serialization. No canonical JSON field varies with this measurement. This is a timing hook, not published performance evidence.
 
+`routeproof routes FILE --from ROUTER --to IPv4` explains one baseline lookup
+in plain text. Supply the source router ID and a canonical IPv4 address in a
+declared prefix. Invalid selectors exit 2. A completed lookup exits 0 even if
+the source or origin is down or the route is absent.
+
+For a remote destination the report lists outgoing interfaces individually.
+It marks the installed next hops and shows the outgoing cost plus the
+neighbor's distance to the origin, before the stub cost. The reverse cost
+is informational. A higher-cost neighbor may itself route back through the
+source. Only selected interfaces satisfy the shortest-path rule. Use a
+failure sweep to determine which alternatives work after reconvergence.
+
 ## Input validation and unsupported constructs
 
 Reject duplicate YAML/JSON keys, multiple YAML documents, custom YAML tags, unknown fields, duplicate IDs, duplicate router IDs, unresolved endpoints/origins/event targets, self-links, noncanonical or invalid addresses, default routes, overlapping prefixes, and event-order violations. Recognized explicit YAML tags are `map`, `seq`, `str`, `int`, `bool`, `float`, and `null` in the standard YAML namespace; their node kinds and the expected field types must agree. Mapping keys must be strings. Diagnostics identify the field or source location, offending value, and expected rule. No accepted input may silently discard a field that could affect routing.
@@ -174,11 +186,42 @@ Limit exhaustion or computation failure returns canonical `status: incomplete`, 
 
 - The baseline has no event. Each later snapshot matches its event in order, ID, sequence, digest and route counts. An applied event changes one component of the specified type and direction. A no-op preserves the previous snapshot digest.
 - Each N−1 case removes exactly its named component from the baseline. The retained cases follow the plan implied by the baseline and declared exclusions. The baseline failure list and each case’s network failures, preexisting failures and endpoint outages must match the assertion records.
+- Each snapshot has at most one route per router and prefix, even when all assertions pass or none were declared. For each N−1 case the reader checks the recorded route losses and ECMP reductions against the baseline and surviving endpoints, including the next-hop counts, reachability and redundancy flags.
 - Physical component lists use topology index order. The loader orders IDs lexically, but a topology constructed through the library may use a different order. Readers preserve the saved order for event changes and N−1 cases and reject empty or duplicate IDs.
 - All retained snapshots cover the same assertion IDs. Findings must match their assertion, scenario, snapshot and event. The reader checks the path source, route decisions, next hops, terminal action or failed edge, cycle closure and partition evidence against the saved state.
 - Assertion statuses agree with their findings. Complete run status follows the assertion outcomes, excluding generated endpoint outages. Incomplete results require a nonempty reason and consistent completed and requested counts. They may contain zero snapshots.
 
 These checks establish internal consistency. Verifying physical link endpoints and the completeness of a partition frontier requires the original topology, which simulation and the independent reference checks use.
+
+### Diagnosing a run
+
+`routeproof explain RESULT --first` selects the first failed or incomplete
+requirement in snapshot order, breaking ties by assertion ID. It skips
+excluded N−1 endpoint outages unless those are the only findings. The
+command returns the run's exit code, just like `explain RESULT --assertion ID`.
+The latter shows the full history for a chosen requirement.
+
+The diagnosis compares the source route at baseline and at the issue. For
+replay it also shows the preceding route when different snapshots are
+involved. Applied changes name the component that entered or left the saved
+physical state. A no-op has no such change, so the report shows its event
+ID and type without guessing its target. The observed boundary describes
+the recorded component. It does not establish a minimal set of failures.
+
+`routeproof summary RESULT --human` adds a timeline with affected requirement
+IDs. Replay shows the route count in each snapshot. Each N−1 case shows
+recorded route losses and ECMP reductions between surviving endpoints.
+Baseline failures count once, with continued failures marked preexisting.
+Network failures and excluded endpoint outages count failed requirement
+evaluations across cases. Incomplete evaluations are counted separately,
+even when the v1 scope lists include them alongside failures.
+The command exits 0 for any complete run and 3 for an incomplete
+run. Both text views use the same saved-result checks as the JSON reports.
+
+The declared requirement count comes from the common assertion IDs in the
+retained snapshots. If a budget stops the run before baseline, the count is
+unknown. With an empty assertion set, `simulate` and `n-1` warn on stderr
+and both text views flag the lack of reachability checks.
 
 ## Semantic comparisons and run summaries
 
@@ -214,7 +257,7 @@ with its failed component in the timeline and recorded assertion scopes
 counted separately. Counts sum the transitions, so a route or assertion can
 contribute more than once. Assertion evaluation totals include the baseline.
 
-Both commands print deterministic JSON with their own `kind` and
+By default both commands print deterministic JSON with their own `kind` and
 `schema_version: 1` and read existing `result.json` files with the same bounded
 digest and reference checks as `explain`. They exit 0 for complete source runs,
 including runs with failed assertions. They exit 3 for incomplete runs and
