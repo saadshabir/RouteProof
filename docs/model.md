@@ -150,6 +150,20 @@ Graph classification takes `O(R + H)` time/storage per destination, where `H` is
 
 `output::SimulationLimits` defaults to 10,000 snapshots (including baseline), 1,000,000 assertion evaluations, 100,000 destination analyses, 10,000,000 cumulative analyzed vertices, 40,000,000 conservatively charged analyzed edges, 2,000,000 retained route rows, 8,000,000 retained next-hop references, and a conservative 64 MiB canonical-output allowance including digest/structure overhead. Edge charging counts the snapshot's total logical next-hop references for each destination analysis, so it may reject earlier than an exact per-destination count. `AnalysisLimits` additionally caps each graph at 1,000,000 vertices and 4,000,000 edges. Routing limits remain those documented above. Library callers may override limits; these counters bound retained work/data, not process RSS. One candidate table/serialization may coexist with completed output.
 
+The v1 output budget charges the initial result with empty history arrays plus
+512 bytes. Each snapshot costs its full encoded size plus 256 bytes, even on a
+no-op. Each assertion costs its encoded size before inserting the result digest,
+plus 128 bytes for the record and 128 per finding. N−1 also charges the baseline
+failure list and each encoded case, with 128 extra bytes per case. Finally, each
+snapshot incurs the encoded event size, including four bytes for the baseline
+`null`. These allowances make the cutoff reproducible even when the final file
+is smaller than the budget.
+
+The writer keeps the encoded assertion and snapshot arrays through the last
+completed snapshot. It hashes those bytes and inserts the result digest at the
+recorded positions in each finding. An interrupted candidate contributes no
+records, summary counts or benchmark samples.
+
 Limit exhaustion or computation failure returns canonical `status: incomplete`, an `incomplete_reason`, and completed/requested snapshot counts. Only fully analyzed snapshots are retained, so a previously passing prefix of a trace never becomes a passing incomplete run. A preflight failure may retain zero snapshots. A small diagnostic result is emitted even when the output allowance is zero. `simulate` returns 3 in these cases. Invalid scenarios return 2 before output creation. Output failures return 3; no successful result is claimed for an unwritten artifact.
 
 `run.json` records compiler/program/model versions, source path, semantic digests, completed snapshots, applied/no-op event counts, and a separate monotonic `simulation_ns`. Its boundary includes replay, route computation, analysis, witness validation, and canonical serialization; it excludes parsing and file writes. No-op events are separately counted and never included in `applied_events`. This diagnostic sample is not published performance or convergence evidence.
