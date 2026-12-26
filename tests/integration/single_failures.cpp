@@ -5,6 +5,53 @@
 
 namespace {
 void require(bool value, const char* message) { if (!value) { throw std::runtime_error(message); } }
+
+void check_interrupted_assertions(const routeproof::input::LoadedScenario& diamond) {
+    using namespace routeproof;
+    using Json = nlohmann::json;
+    auto scenario = Json::parse(diamond.normalized_json);
+    for (auto& link : scenario["links"]) {
+        if (link["b"] == "d") { link["initial_state"] = "down"; }
+    }
+    scenario["prefixes"].push_back({{"prefix", "10.10.1.0/24"}, {"origin", "a"}, {"stub_cost", 1}});
+    auto check = scenario["assertions"][0];
+    check.update(Json{{"id", "b-to-a"}, {"source", "b"}, {"destination", "10.10.1.1"}});
+    scenario["assertions"].push_back(check);
+    check.update(Json{{"id", "c-to-d"}, {"source", "c"}, {"destination", "10.10.4.1"}});
+    scenario["assertions"].push_back(check);
+    const auto loaded = input::parse_scenario(scenario.dump());
+
+    // Two destinations per snapshot. Interrupt the third snapshot before its
+    // first check, then after staging a failure and its digest insertion point.
+    output::SimulationLimits before, during;
+    before.max_destination_analyses = 4;
+    during.max_destination_analyses = 5;
+    output::SimulationMetrics metrics;
+    const auto replay = output::simulate(loaded, during, &metrics);
+    require(replay.exit_code == 3 && replay.json == output::simulate(loaded, before).json &&
+            replay.summary.completed_snapshots == 2 && replay.summary.noop_events == 1,
+            "interrupted no-op leaked a partially encoded assertion");
+    require(metrics.snapshots.size() == 2 && metrics.snapshots.back().assertion_evaluations == 3 &&
+            metrics.snapshots.back().failed_assertions == 2 && metrics.snapshots.back().destination_analyses == 2 &&
+            metrics.core_processing_ns == metrics.snapshots[0].processing_ns + metrics.snapshots[1].processing_ns,
+            "interrupted checks changed published metrics");
+    const auto sweep = output::n_minus_one(loaded, during);
+    require(sweep.exit_code == 3 && sweep.json == output::n_minus_one(loaded, before).json &&
+            sweep.summary.completed_snapshots == 2 && sweep.summary.baseline_requirement_failures == 2 &&
+            sweep.summary.network_requirement_failures == 1 && sweep.summary.endpoint_outages == 0,
+            "interrupted case changed the published failure classifications");
+    for (const auto* run : {&replay, &sweep}) {
+        const auto result = Json::parse(run->json);
+        require(result.dump() == run->json && result.at("assertions").size() == 6,
+                "partial result lost canonical assertion bytes");
+        for (const auto& record : result.at("assertions")) {
+            for (const auto& finding : record.at("findings")) {
+                require(finding.at("result_sha256") == run->summary.canonical_sha256,
+                        "finding refers to an unpublished result");
+            }
+        }
+    }
+}
 }
 int main(int argc, char** argv) {
     using namespace routeproof;
@@ -40,6 +87,21 @@ int main(int argc, char** argv) {
         require(result.at("resilience").at("completed_cases") == 8 && result.at("events").size() == 8,
                 "authored replay events were used as the N-1 plan");
         require(output.json == output::n_minus_one(loaded).json, "N-1 output is not repeatable");
+        check_interrupted_assertions(loaded);
+        // Frozen v1 cutoffs for the baseline, a reduction, and both endpoint outages.
+        struct Cutoff { std::size_t bytes, snapshots, reductions, endpoints; };
+        for (const auto& cut : {Cutoff{2647, 0, 0, 0}, {2648, 1, 0, 0}, {11163, 4, 3, 0},
+                               {11164, 5, 4, 0}, {13791, 5, 4, 0}, {13792, 6, 4, 1},
+                               {19858, 8, 6, 1}, {19859, 9, 6, 2}}) {
+            output::SimulationLimits limits;
+            limits.max_output_bytes = cut.bytes;
+            const auto partial = output::n_minus_one(loaded, limits);
+            require(partial.summary.completed_snapshots == cut.snapshots &&
+                    partial.summary.redundancy_reductions == cut.reductions &&
+                    partial.summary.endpoint_outages == cut.endpoints &&
+                    partial.exit_code == (cut.snapshots == 9 ? 0 : 3),
+                    "sweep byte cutoff changed or unpublished case affected the summary");
+        }
         auto modified = Json::parse(loaded.normalized_json);
         modified["assertions"] = Json::array();
         modified["events"] = Json::array();

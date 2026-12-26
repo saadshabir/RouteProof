@@ -1,5 +1,5 @@
 #include "routeproof/output/simulation.hpp"
-#include "baseline_document.hpp"
+#include "simulation_history.hpp"
 #include "result_document.hpp"
 #include "sha256.hpp"
 #include "routeproof/engine/replay.hpp"
@@ -9,69 +9,25 @@
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <map>
-#include <memory>
-#include <set>
 #include <sstream>
-#include <string_view>
+#include <vector>
 
 namespace routeproof::output {
 namespace {
 using Json = nlohmann::json;
 using routeproof::detail::sha256_hex;
 using detail::digest;
-using detail::digest_with_array;
+using detail::AssertionResult;
+using detail::Outcome;
+using detail::Scope;
+using Clock = std::chrono::steady_clock;
+
 // Result files are untrusted even when their unkeyed digests match. JSON's
 // default UTF-8 output leaves C1 terminal controls and bidi overrides intact.
 std::string display_json(const Json& value) { return value.dump(-1, ' ', true); }
 void charge(std::size_t& used, std::size_t count, std::size_t limit, const char* message) {
     if (used > limit || count > limit - used) { throw spf::ResourceLimit(message); }
     used += count;
-}
-Json finding_json(const input::LoadedScenario& loaded, const engine::Snapshot& snapshot,
-                  const std::string& hash, const model::ReachabilityAssertion& assertion,
-                  const analysis::Finding& finding) {
-    const auto& topology = loaded.topology;
-    const auto& scenario = topology.scenario;
-    Json path = Json::array();
-    for (const auto& step : finding.path) {
-        const auto* route = forwarding::lookup(snapshot.tables, step.router, assertion.destination_prefix);
-        Json decision = route ? Json{{"kind", route->kind == forwarding::RouteKind::connected ? "connected" : "ospf"},
-                                     {"metric", route->metric}} : Json{{"kind", "absent"}};
-        // Malformed out-of-domain hops are library-only incomplete findings.
-        Json hop = step.hop && step.hop->neighbor < scenario.routers.size() && step.hop->link < scenario.links.size()
-            ? detail::hop_json(topology, *step.hop) : Json{{"action", finding.kind}};
-        path.push_back(Json{{"router", scenario.routers[step.router].id},
-                            {"next_hop", std::move(hop)}, {"route_decision", std::move(decision)}});
-    }
-    Json result{{"assertion_id", assertion.id}, {"kind", finding.kind},
-        {"source", scenario.routers[assertion.source].id}, {"destination", assertion.destination.to_string()},
-        {"destination_prefix", scenario.prefixes[assertion.destination_prefix].network.to_string()},
-        {"destination_origin", scenario.routers[scenario.prefixes[assertion.destination_prefix].origin].id},
-        {"ecmp_quantifier", "all"}, {"event_id", snapshot.event ? Json(snapshot.event->id) : Json(nullptr)},
-        {"sequence", snapshot.event ? Json(snapshot.event->sequence) : Json(nullptr)},
-        {"scenario_sha256", loaded.scenario_sha256}, {"snapshot_sha256", hash}, {"path", std::move(path)},
-        {"message", "Universal ECMP delivery failed: " + finding.terminal_reason},
-        {"terminal_reason", finding.terminal_reason},
-        {"reproduction_argv", Json::array({"routeproof", "simulate", "<scenario>", "--out", "<output>"})}};
-    if (finding.cycle_entry) { result["cycle_entry"] = *finding.cycle_entry; }
-    if (finding.kind == "no_route") {
-        const auto origin = scenario.prefixes[assertion.destination_prefix].origin;
-        if (std::find(finding.component.begin(), finding.component.end(), origin) == finding.component.end()) {
-            result["unreachable_origin"] = scenario.routers[origin].id;
-        } else {
-            result["message"] = "Forwarding action missing within a physically connected component";
-        }
-        result["reachable_component"] = Json::array(); result["frontier"] = Json::array();
-        for (const auto router : finding.component) { result["reachable_component"].push_back(scenario.routers[router].id); }
-        for (const auto& frontier : finding.frontier) {
-            result["frontier"].push_back(Json{{"kind", "link"}, {"link", scenario.links[frontier.link].id},
-                {"state", frontier.administratively_down ? "administratively_down" : "endpoint_unavailable"}});
-        }
-        for (const auto router : finding.unavailable_boundary_routers) {
-            result["frontier"].push_back(Json{{"kind", "router"}, {"router", scenario.routers[router].id}, {"state", "unavailable"}});
-        }
-    }
-    return result;
 }
 Json resilience_plan(const model::Scenario& scenario, std::size_t requested_cases) {
     Json excluded = Json::array();
@@ -91,25 +47,19 @@ Json resilience_plan(const model::Scenario& scenario, std::size_t requested_case
         {"authored_events_ignored", scenario.events.size()}, {"excluded_components", std::move(excluded)},
         {"baseline_failed_requirements", Json::array()}, {"cases", Json::array()}};
 }
-Json resilience_case(const model::Topology& topology, const forwarding::Tables& baseline,
-                     const engine::Snapshot& snapshot, const Json& assertions, const std::string& id) {
-    const auto& scenario = topology.scenario;
+Json resilience_case(const model::Scenario& scenario,
+                     const engine::Snapshot& snapshot, const std::string& id) {
     const auto& event = *snapshot.event;
     const bool link = event.type == model::EventType::link_down;
-    Json result{{"snapshot_id", id},
+    return Json{{"snapshot_id", id},
         {"failure", Json{{"kind", link ? "link" : "router"},
             {"target", link ? scenario.links[event.target_index].id : scenario.routers[event.target_index].id}}},
         {"failed_requirements", Json::array()}, {"preexisting_failures", Json::array()},
         {"endpoint_outages", Json::array()}, {"unreachable_routes", Json::array()},
         {"redundancy_reductions", Json::array()}};
-    for (const auto& record : assertions) {
-        const auto& scope = record.at("failure_scope");
-        if (scope == "network") { result["failed_requirements"].push_back(record.at("assertion_id")); }
-        else if (scope == "baseline") { result["preexisting_failures"].push_back(record.at("assertion_id")); }
-        else if (scope == "source_outage" || scope == "destination_outage") {
-            result["endpoint_outages"].push_back(Json{{"assertion_id", record.at("assertion_id")}, {"kind", scope}});
-        }
-    }
+}
+void route_impacts(const model::Scenario& scenario, const forwarding::Tables& baseline,
+                   const engine::Snapshot& snapshot, Json& result, SimulationSummary& summary) {
     for (model::RouterIndex source = 0; source < baseline.routers.size(); ++source) {
         if (!snapshot.state.available_routers[source]) { continue; }
         for (const auto& route : baseline.routers[source]) {
@@ -123,20 +73,16 @@ Json resilience_case(const model::Topology& topology, const forwarding::Tables& 
                           {"origin", scenario.routers[prefix.origin].id}};
             if (!remaining) { result["unreachable_routes"].push_back(identity); }
             if (before > 1 && after < before) {
+                ++summary.redundancy_reductions;
                 identity.update(Json{{"baseline_next_hops", before}, {"remaining_next_hops", after},
                     {"redundancy_lost", after < 2}, {"reachable", remaining != nullptr}});
                 result["redundancy_reductions"].push_back(std::move(identity));
             }
         }
     }
-    return result;
 }
-SimulationOutput simulate_impl(const input::LoadedScenario& loaded, const SimulationLimits& limits,
-                              SimulationMetrics* metrics, bool single_failures) {
-    using Clock = std::chrono::steady_clock;
-    Clock::time_point start;
-    SimulationSummary summary;
-    if (metrics) { *metrics = {}; }
+
+Json result_header(const input::LoadedScenario& loaded) {
     Json result{{"schema_version", 1}, {"model", model_id}, {"scenario_name", loaded.topology.scenario.name},
         {"scenario_sha256", loaded.scenario_sha256}, {"events_sha256", loaded.events_sha256},
         {"assertions_sha256", loaded.assertions_sha256}, {"status", "pass"},
@@ -148,212 +94,224 @@ SimulationOutput simulate_impl(const input::LoadedScenario& loaded, const Simula
         result["events_sha256"] = digest(normalized.at("events"));
         result["assertions_sha256"] = digest(normalized.at("assertions"));
     }
-    const auto count = single_failures ? engine::single_failure_count(loaded.topology) : loaded.topology.scenario.events.size();
-    if (single_failures) {
+    return result;
+}
+
+Json event_json(const engine::Snapshot& snapshot, const std::string& hash) {
+    if (!snapshot.event) { return nullptr; }
+    const auto& value = *snapshot.event;
+    return Json{{"id", value.id}, {"sequence", value.sequence}, {"at_ns", value.at_ns},
+        {"type", model::event_type_name(value.type)}, {"disposition", snapshot.applied ? "applied" : "noop"},
+        {"snapshot_sha256", hash}, {"route_entries", snapshot.tables.route_entries},
+        {"next_hop_references", snapshot.tables.next_hop_references}};
+}
+
+struct Budget {
+    const SimulationLimits& limits;
+    std::size_t bytes;
+    std::size_t analyses{}, vertices{}, edges{}, routes{}, hops{};
+
+    void preflight(std::size_t events, std::size_t assertions) const {
+        if (events >= limits.max_snapshots) { throw spf::ResourceLimit("snapshot budget exceeded"); }
+        // Every snapshot (including each no-op) evaluates every assertion.
+        if (assertions && events + 1 > limits.max_assertion_evaluations / assertions) {
+            throw spf::ResourceLimit("assertion evaluation budget exceeded");
+        }
+    }
+    void retain(const forwarding::Tables& tables) {
+        charge(routes, tables.route_entries, limits.max_retained_routes, "retained route budget exceeded");
+        charge(hops, tables.next_hop_references, limits.max_retained_next_hops, "retained next-hop budget exceeded");
+    }
+    void destination(const forwarding::Tables& tables) {
+        charge(analyses, 1, limits.max_destination_analyses, "destination analysis budget exceeded");
+        charge(vertices, tables.routers.size(), limits.max_analyzed_vertices, "analyzed vertex budget exceeded");
+        // The per-graph check also applies its exact destination-specific cap.
+        charge(edges, tables.next_hop_references, limits.max_analyzed_edges, "analyzed edge budget exceeded");
+    }
+    // Preserve the v1 allowances for structure and the digests added at publication.
+    void output(std::size_t size) {
+        charge(bytes, size, limits.max_output_bytes, "canonical output byte budget exceeded");
+    }
+};
+
+Scope failure_scope(const model::Scenario& scenario, const model::Event* event,
+                    const model::ReachabilityAssertion& assertion, const analysis::Finding& finding,
+                    bool preexisting) {
+    if (!event) { return Scope::baseline; }
+    if (event->type == model::EventType::router_down) {
+        if (event->target_index == assertion.source) { return Scope::source_outage; }
+        if (finding.kind == "destination_down" &&
+            event->target_index == scenario.prefixes[assertion.destination_prefix].origin) {
+            return Scope::destination_outage;
+        }
+    }
+    return preexisting ? Scope::baseline : Scope::network;
+}
+
+using Analyses = std::map<model::PrefixIndex, analysis::DestinationAnalysis>;
+AssertionResult evaluate(const model::Topology& topology, const engine::Snapshot& snapshot,
+                         const model::ReachabilityAssertion& assertion, Analyses& cache, Budget& budget,
+                         bool sweep, bool preexisting) {
+    const auto prefix = assertion.destination_prefix;
+    auto graph = cache.find(prefix);
+    if (graph == cache.end()) {
+        budget.destination(snapshot.tables);
+        graph = cache.try_emplace(prefix, topology, snapshot.state, snapshot.tables, prefix, budget.limits.analysis).first;
+    }
+    auto finding = graph->second.check(assertion.source);
+    if (!finding) { return {Outcome::pass, Scope::none, {}}; }
+    analysis::validate_witness(topology, snapshot.state, snapshot.tables, prefix, assertion.source, *finding);
+    const auto outcome = finding->kind == "incomplete" ? Outcome::incomplete : Outcome::fail;
+    const auto scope = sweep ? failure_scope(topology.scenario, snapshot.event, assertion, *finding, preexisting)
+                             : Scope::none;
+    return {outcome, scope, std::move(finding)};
+}
+
+// A candidate owns all summary changes until every charge succeeds.
+struct Candidate {
+    SimulationSummary summary;
+    Outcome status;
+    Json resilience;
+
+    void account(const AssertionResult& check, const std::string& id, bool baseline) {
+        switch (check.scope) {
+            // Endpoint outages are recorded but do not fail the sweep.
+            case Scope::source_outage:
+            case Scope::destination_outage:
+                ++summary.endpoint_outages;
+                resilience["endpoint_outages"].push_back(Json{{"assertion_id", id}, {"kind", name(check.scope)}});
+                return;
+            case Scope::network:
+                ++summary.network_requirement_failures;
+                resilience["failed_requirements"].push_back(id);
+                break;
+            case Scope::baseline:
+                if (baseline) {
+                    ++summary.baseline_requirement_failures;
+                    resilience.push_back(id);
+                } else {
+                    resilience["preexisting_failures"].push_back(id);
+                }
+                break;
+            case Scope::none: break;
+        }
+        status = std::max(status, check.outcome);
+    }
+
+    void publish(Json& result, const engine::Snapshot& snapshot, Json event, bool sweep) {
+        if (snapshot.event) {
+            result["events"].push_back(std::move(event));
+            if (snapshot.applied) { ++summary.applied_events; }
+            else { ++summary.noop_events; }
+            if (sweep) {
+                result["resilience"]["cases"].push_back(std::move(resilience));
+                result["resilience"]["completed_cases"] = summary.applied_events;
+            }
+        } else if (sweep) {
+            result["resilience"]["baseline_failed_requirements"] = std::move(resilience);
+        }
+        ++summary.completed_snapshots;
+    }
+};
+
+void record_tables(SnapshotSample& sample, const engine::Snapshot& snapshot) {
+    sample.applied = snapshot.applied;
+    sample.route_entries = snapshot.tables.route_entries;
+    sample.next_hop_references = snapshot.tables.next_hop_references;
+    for (const auto& table : snapshot.tables.routers) {
+        for (const auto& route : table) { sample.max_ecmp_width = std::max(sample.max_ecmp_width, route.next_hops->size()); }
+    }
+    sample.available_routers = std::count(snapshot.state.available_routers.begin(), snapshot.state.available_routers.end(), true);
+}
+
+SimulationOutput simulate_impl(const input::LoadedScenario& loaded, const SimulationLimits& limits,
+                              SimulationMetrics* metrics, bool sweep) {
+    const auto& topology = loaded.topology;
+    const auto& scenario = topology.scenario;
+    const auto count = sweep ? engine::single_failure_count(topology) : scenario.events.size();
+    if (metrics) { *metrics = {}; }
+    auto result = result_header(loaded);
+    SimulationSummary summary;
+    Outcome status = Outcome::pass;
+    if (sweep) {
         result["analysis_mode"] = "n-1";
-        result["resilience"] = resilience_plan(loaded.topology.scenario, count);
+        result["resilience"] = resilience_plan(scenario, count);
         summary.analysis_mode = "n-1";
         summary.requested_cases = count;
     }
-    // single_failures retains its baseline for the duration of all callbacks.
-    const forwarding::Tables* baseline_tables = nullptr;
-    std::set<std::string> baseline_failures;
-    std::string snapshot_hash;
-    std::string published_snapshots = "[";
-    std::size_t published_bytes = published_snapshots.size();
-    std::size_t physical_bytes = 0;
-    std::size_t evaluations = 0, analyses = 0, vertices = 0, edges = 0, routes = 0, hops = 0, bytes = result.dump().size() + 512;
+    Budget budget{limits, result.dump().size() + 512};
+    detail::SimulationHistory history(loaded, sweep);
     try {
-        // Preflight the requested coverage rather than run an arbitrarily long
-        // trace until its budget is exhausted. Missing coverage stays explicit.
-        if (count >= limits.max_snapshots) { throw spf::ResourceLimit("snapshot budget exceeded"); }
-        if (!loaded.topology.scenario.assertions.empty() &&
-            count + 1 > limits.max_assertion_evaluations / loaded.topology.scenario.assertions.size()) {
-            throw spf::ResourceLimit("assertion evaluation budget exceeded");
-        }
-        detail::SnapshotWriter writer(loaded.topology);
-        Json snapshot_document;
-        std::string snapshot_routes;
-        std::string surrounding_fields;
-        const auto run = single_failures ? engine::single_failures : engine::replay;
-        run(loaded.topology, [&](const engine::Snapshot& snapshot) {
+        budget.preflight(count, scenario.assertions.size());
+        // single_failures retains the baseline tables throughout the sweep.
+        const forwarding::Tables* baseline = nullptr;
+        std::vector<bool> preexisting(sweep ? scenario.assertions.size() : 0);
+        Clock::time_point start;
+        const auto run = sweep ? engine::single_failures : engine::replay;
+        run(topology, [&](const engine::Snapshot& snapshot) {
             SnapshotSample sample;
             if (metrics) {
                 sample.processing_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
             }
-            charge(routes, snapshot.tables.route_entries, limits.max_retained_routes, "retained route budget exceeded");
-            charge(hops, snapshot.tables.next_hop_references, limits.max_retained_next_hops, "retained next-hop budget exceeded");
-            // The baseline initializes these values. On a no-op, replay
-            // supplies the same physical state and tables as the last snapshot.
-            const bool noop = snapshot.event && !snapshot.applied;
-            if (!noop) {
-                snapshot_document = writer.fields(snapshot.state);
-                writer.write_routes(snapshot_routes, snapshot.tables);
-                snapshot_hash = digest_with_array(snapshot_document, "routes", snapshot_routes, surrounding_fields);
-                physical_bytes = surrounding_fields.size() + snapshot_routes.size();
-            }
+            budget.retain(snapshot.tables);
             const auto id = snapshot.event ? "event-" + std::to_string(snapshot.event->sequence) : "baseline";
-            if (metrics) {
-                sample.id = id; sample.applied = snapshot.applied;
-                sample.route_entries = snapshot.tables.route_entries;
-                sample.next_hop_references = snapshot.tables.next_hop_references;
-                for (const auto& table : snapshot.tables.routers) {
-                    for (const auto& route : table) { sample.max_ecmp_width = std::max(sample.max_ecmp_width, route.next_hops->size()); }
-                }
-                sample.available_routers = std::count(snapshot.state.available_routers.begin(), snapshot.state.available_routers.end(), true);
+            budget.output(history.begin(snapshot, id) + 256);
+
+            Candidate next{summary, status, {}};
+            if (sweep) {
+                next.resilience = snapshot.event ? resilience_case(scenario, snapshot, id) : Json::array();
+                if (!snapshot.event) { baseline = &snapshot.tables; }
             }
-            Json identity{{"id", id}, {"sha256", snapshot_hash},
-                {"sequence", snapshot.event ? Json(snapshot.event->sequence) : Json(nullptr)},
-                {"event_id", snapshot.event ? Json(snapshot.event->id) : Json(nullptr)}};
-            // Joining the physical and identity fields replaces two braces
-            // with a comma. Charge the full snapshot even on a no-op.
-            charge(bytes, physical_bytes + identity.dump().size() - 1 + 256,
-                   limits.max_output_bytes, "canonical output byte budget exceeded");
-            Json assertions = Json::array();
-            Json baseline_failed_requirements = Json::array();
-            std::map<model::PrefixIndex, std::unique_ptr<analysis::DestinationAnalysis>> cache;
-            std::string status = "pass";
-            for (const auto& assertion : loaded.topology.scenario.assertions) {
+            Analyses cache;
+            for (std::size_t i = 0; i < scenario.assertions.size(); ++i) {
+                const auto& assertion = scenario.assertions[i];
                 const auto analysis_start = metrics ? Clock::now() : Clock::time_point{};
-                charge(evaluations, 1, limits.max_assertion_evaluations, "assertion evaluation budget exceeded");
-                auto& graph = cache[assertion.destination_prefix];
-                if (!graph) {
-                    charge(analyses, 1, limits.max_destination_analyses, "destination analysis budget exceeded");
-                    charge(vertices, loaded.topology.scenario.routers.size(), limits.max_analyzed_vertices, "analyzed vertex budget exceeded");
-                    // Conservative edge charge includes all prefixes; the graph
-                    // also enforces its exact per-destination edge budget.
-                    charge(edges, snapshot.tables.next_hop_references, limits.max_analyzed_edges, "analyzed edge budget exceeded");
-                    graph = std::make_unique<analysis::DestinationAnalysis>(loaded.topology, snapshot.state,
-                        snapshot.tables, assertion.destination_prefix, limits.analysis);
-                }
-                auto finding = graph->check(assertion.source);
-                if (finding) {
-                    analysis::validate_witness(loaded.topology, snapshot.state, snapshot.tables,
-                                              assertion.destination_prefix, assertion.source, *finding);
-                }
+                const auto check = evaluate(topology, snapshot, assertion, cache, budget, sweep, sweep && preexisting[i]);
                 if (metrics) {
                     sample.processing_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - analysis_start).count();
                     ++sample.assertion_evaluations;
-                    if (finding) {
-                        if (finding->kind == "incomplete") { ++sample.incomplete_assertions; }
-                        else { ++sample.failed_assertions; }
-                    }
+                    sample.failed_assertions += check.outcome == Outcome::fail;
+                    sample.incomplete_assertions += check.outcome == Outcome::incomplete;
                 }
-                Json record{{"assertion_id", assertion.id}, {"snapshot_id", id}, {"snapshot_sha256", snapshot_hash},
-                    {"status", "pass"}, {"findings", Json::array()}};
-                std::string_view scope = "none";
-                if (finding) {
-                    const char* outcome = finding->kind == "incomplete" ? "incomplete" : "fail";
-                    record["status"] = outcome;
-                    record["findings"].push_back(finding_json(loaded, snapshot, snapshot_hash, assertion, *finding));
-                    if (single_failures) {
-                        if (!snapshot.event) {
-                            scope = "baseline";
-                            baseline_failed_requirements.push_back(assertion.id);
-                        } else if (snapshot.event->type == model::EventType::router_down &&
-                                   snapshot.event->target_index == assertion.source) {
-                            scope = "source_outage";
-                        } else if (finding->kind == "destination_down" && snapshot.event->type == model::EventType::router_down && snapshot.event->target_index ==
-                                   loaded.topology.scenario.prefixes[assertion.destination_prefix].origin) {
-                            scope = "destination_outage";
-                        } else { scope = baseline_failures.contains(assertion.id) ? "baseline" : "network"; }
-                        record["findings"][0]["reproduction_argv"][1] = "n-1";
-                    }
-                    // Expected endpoint outages do not affect the sweep outcome.
-                    if (scope != "source_outage" && scope != "destination_outage" && status != "incomplete") {
-                        status = outcome;
-                    }
-                }
-                if (single_failures) { record["failure_scope"] = scope; }
-                charge(bytes, record.dump().size() + 128 + record.at("findings").size() * 128,
-                       limits.max_output_bytes, "canonical output byte budget exceeded");
-                assertions.push_back(std::move(record));
+                if (sweep && !snapshot.event) { preexisting[i] = check.scope == Scope::baseline; }
+                next.account(check, assertion.id, !snapshot.event);
+                budget.output(history.append(snapshot, assertion, check) + 128 + (check.finding ? 128 : 0));
             }
-            Json failure_case;
-            if (single_failures) {
-                if (snapshot.event) {
-                    failure_case = resilience_case(loaded.topology, *baseline_tables, snapshot, assertions, id);
-                    charge(bytes, failure_case.dump().size() + 128, limits.max_output_bytes,
-                           "canonical output byte budget exceeded");
-                } else {
-                    charge(bytes, baseline_failed_requirements.dump().size(), limits.max_output_bytes,
-                           "canonical output byte budget exceeded");
-                }
+            if (sweep) {
+                if (snapshot.event) { route_impacts(scenario, *baseline, snapshot, next.resilience, next.summary); }
+                budget.output(next.resilience.dump().size() + (snapshot.event ? 128 : 0));
             }
-            Json event;
-            if (snapshot.event) {
-                const auto& value = *snapshot.event;
-                event = Json{{"id", value.id}, {"sequence", value.sequence}, {"at_ns", value.at_ns},
-                    {"type", model::event_type_name(value.type)}, {"disposition", snapshot.applied ? "applied" : "noop"},
-                    {"snapshot_sha256", snapshot_hash}, {"route_entries", snapshot.tables.route_entries},
-                    {"next_hop_references", snapshot.tables.next_hop_references}};
-            }
-            charge(bytes, event.dump().size(), limits.max_output_bytes, "canonical output byte budget exceeded");
-            snapshot_document.update(identity);
+            auto event = event_json(snapshot, history.snapshot_hash());
+            budget.output(event.dump().size()); // Includes the baseline null.
             if (metrics) {
+                sample.id = id;
+                record_tables(sample, snapshot);
                 sample.destination_analyses = cache.size();
                 sample.retained_snapshots = summary.completed_snapshots;
                 sample.steady_rss_bytes = bench::steady_rss_bytes();
             }
-            // Publish a snapshot and all of its assertions together. A failed
-            // candidate contributes neither an event nor partial assertions.
-            if (summary.completed_snapshots != 0) { published_snapshots += ','; }
-            detail::append_with_array(published_snapshots, snapshot_document, "routes", snapshot_routes);
-            published_bytes = published_snapshots.size();
-            ++summary.completed_snapshots;
-            if (single_failures) {
-                if (snapshot.event) {
-                    summary.network_requirement_failures += failure_case.at("failed_requirements").size();
-                    summary.endpoint_outages += failure_case.at("endpoint_outages").size();
-                    summary.redundancy_reductions += failure_case.at("redundancy_reductions").size();
-                    result["resilience"]["cases"].push_back(std::move(failure_case));
-                    result["resilience"]["completed_cases"] = result["resilience"]["cases"].size();
-                } else {
-                    baseline_tables = &snapshot.tables;
-                    for (const auto& assertion : baseline_failed_requirements) {
-                        baseline_failures.insert(assertion.get<std::string>());
-                    }
-                    summary.baseline_requirement_failures = baseline_failed_requirements.size();
-                    result["resilience"]["baseline_failed_requirements"] = std::move(baseline_failed_requirements);
-                }
-            }
-            if (snapshot.event) {
-                result["events"].push_back(std::move(event));
-                if (snapshot.applied) { ++summary.applied_events; }
-                else { ++summary.noop_events; }
-            }
-            for (auto& record : assertions) { result["assertions"].push_back(std::move(record)); }
-            if (status != "pass" && result["status"] != "incomplete") { result["status"] = status; }
+
+            // All checks and charges succeeded. Publish the entire candidate.
+            history.commit();
+            next.publish(result, snapshot, std::move(event), sweep);
+            summary = std::move(next.summary);
+            status = next.status;
             if (metrics) {
                 metrics->core_processing_ns += sample.processing_ns;
                 metrics->snapshots.push_back(std::move(sample));
             }
         }, limits.routing, metrics ? engine::BeforeSnapshot([&] { start = Clock::now(); }) : engine::BeforeSnapshot{});
     } catch (const std::exception& error) {
-        published_snapshots.resize(published_bytes);
-        result["status"] = "incomplete";
+        status = Outcome::incomplete;
         result["incomplete_reason"] = error.what();
     }
-    if (result["status"] == "incomplete") {
+    if (status == Outcome::incomplete) {
         if (!result.contains("incomplete_reason")) { result["incomplete_reason"] = "incomplete reachability analysis"; }
         result["completed_snapshots"] = summary.completed_snapshots;
         result["requested_snapshots"] = count + 1;
     }
-    published_snapshots += ']';
-    std::string serialized;
-    const auto hash = digest_with_array(result, "snapshots", published_snapshots, serialized);
-    result["canonical_sha256"] = hash;
-    for (auto& assertion : result["assertions"]) {
-        for (auto& finding : assertion["findings"]) { finding["result_sha256"] = hash; }
-    }
-    summary.status = result.at("status").get<std::string>();
-    summary.canonical_sha256 = hash;
-    const auto code = detail::status_code(summary.status);
-    serialized.clear();
-    const auto offset = detail::append_with_array(serialized, result, "snapshots", {});
-    published_snapshots.insert(0, serialized, 0, offset);
-    published_snapshots.append(serialized, offset);
-    return {std::move(published_snapshots), code, std::move(summary)};
+    summary.status = name(status);
+    return history.finish(result, std::move(summary));
 }
 }
 SimulationOutput simulate(const input::LoadedScenario& loaded, const SimulationLimits& limits,
