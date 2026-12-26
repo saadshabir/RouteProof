@@ -47,10 +47,14 @@ def check(prefix, working, version):
     assert sum(item['status'] == 'fail' for item in result['assertions']) == 2
     json.loads(run('summary', out / 'result.json').stdout)
     run('explain', out / 'result.json', '--assertion', 'a-to-d', expected=1)
+    assert 'link cd down' in run('explain', out / 'result.json', '--first', expected=1).stdout
+    shared = data / 'examples/shared-downstream.yaml'
+    assert 'metric 10' in run('routes', shared, '--from', 'r0', '--to', '10.0.2.1').stdout
     json.loads(run('compare', out / 'result.json', out / 'result.json').stdout)
     sweep = working / 'single failures'
     run('n-1', scenario, '--out', sweep)
     assert json.loads((sweep / 'result.json').read_text())['status'] == 'pass'
+    assert 'Endpoint outages 2' in run('summary', sweep / 'result.json', '--human').stdout
     sample = working / 'sample'
     run('bench-sample', scenario, '--out', sample, expected=1)
     assert (sample / 'result.json').read_bytes() == (out / 'result.json').read_bytes()

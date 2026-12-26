@@ -54,6 +54,8 @@ def check_write_failure(binary, diamond, result, directory):
     with result.open("rb") as stream:
         for args in [("--version",), ("--help",), ("validate", diamond), ("validate", diamond, "--normalized"),
                      ("routes", diamond), ("explain", result, "--assertion", "a-to-d"),
+                     ("routes", diamond, "--from", "a", "--to", "10.10.4.1"),
+                     ("explain", result, "--first"), ("summary", result, "--human"),
                      *((cmd, diamond, "--out", directory / cmd) for cmd in ("simulate", "n-1", "bench-sample"))]:
             process = subprocess.run([binary, *args], stdout=stream, stderr=subprocess.PIPE, text=True, timeout=20)
             assert process.returncode == 3 and "could not write report to stdout" in process.stderr, args
@@ -190,7 +192,8 @@ def check_result_validation(binary, diamond, replay, sweep, directory):
     path = directory / "supplied.json"
 
     def reject():
-        for args in [("explain", path, "--assertion", "a-to-d"), ("summary", path), ("compare", replay, path)]:
+        for args in [("explain", path, "--assertion", "a-to-d"), ("summary", path), ("compare", replay, path),
+                     ("explain", path, "--first"), ("summary", path, "--human")]:
             assert not cli(binary, *args, code=2)
 
     def malformed(original, mutate):
@@ -283,12 +286,20 @@ def check_result_validation(binary, diamond, replay, sweep, directory):
         physical = {k: snapshot[k] for k in ("available_routers", "administratively_up_links", "routes")}
         data = json.dumps(physical, sort_keys=True, separators=(",", ":")).encode()
         snapshot["sha256"] = hashlib.sha256(data).hexdigest()
-        doc["events"][index - 1]["snapshot_sha256"] = snapshot["sha256"]
+        if index:
+            doc["events"][index - 1]["snapshot_sha256"] = snapshot["sha256"]
         for record in doc["assertions"]:
             if record["snapshot_id"] == snapshot["id"]:
                 record["snapshot_sha256"] = snapshot["sha256"]
                 for finding in record["findings"]:
                     finding["snapshot_sha256"] = snapshot["sha256"]
+
+    # The last snapshot passes and is never visited by the first failure's
+    # witness. Keep both the route and next-hop counts unchanged.
+    assert document["assertions"][-1]["status"] == "pass"
+    duplicate = copy.deepcopy(document["snapshots"][-1]["routes"])
+    duplicate[2] = duplicate[0]
+    malformed(document, lambda d: change_state(d, 5, "routes", duplicate))
 
     # A supplied forwarding table may have a cycle even though converged SPF
     # cannot produce one. Check the actual a -> c -> a edges and repeated vertex.
@@ -307,6 +318,7 @@ def check_result_validation(binary, diamond, replay, sweep, directory):
     rehash(loop)
     write_json(path, loop)
     assert "cycle enters at step 0" in cli(binary, "explain", path, "--assertion", "a-to-d", code=1)
+    assert "a via ac@a c via ac@c a (loop)" in cli(binary, "explain", path, "--first", code=1)
     # Index by key without changing array order in the hashed document.
     reordered = copy.deepcopy(loop)
     change_state(reordered, 1, "routes", routes[::-1])
@@ -330,6 +342,36 @@ def check_result_validation(binary, diamond, replay, sweep, directory):
         malformed(loop, lambda d: mutate(d["assertions"][1]["findings"][0]))
 
     document = json.loads(sweep.read_text())
+    # An invalid outgoing interface gives an incomplete evaluation, even
+    # though v1 groups it with failures of the same scope. Keep the other
+    # endpoint outages and the route widths intact.
+    for index in (0, 1):
+        partial = copy.deepcopy(document)
+        partial.update(status="incomplete", incomplete_reason="incomplete reachability analysis",
+                       completed_snapshots=9, requested_snapshots=9)
+        snapshot = partial["snapshots"][index]
+        route = snapshot["routes"][0]
+        hop = route["next_hops"][0]
+        hop["interface"] = "invalid"
+        finding = copy.deepcopy(partial["assertions"][5]["findings"][0])
+        finding.update(kind="incomplete", terminal_reason="incomplete", message="invalid interface",
+                       sequence=snapshot["sequence"], event_id=snapshot["event_id"],
+                       path=[{"router": "a", "route_decision": {"kind": route["kind"], "metric": route["metric"]},
+                              "next_hop": hop}])
+        partial["assertions"][index].update(status="incomplete", findings=[finding],
+                                            failure_scope="network" if index else "baseline")
+        plan = partial["resilience"]
+        failures = plan["cases"][0]["failed_requirements"] if index else plan["baseline_failed_requirements"]
+        failures.append("a-to-d")
+        change_state(partial, index, "routes", snapshot["routes"])
+        rehash(partial)
+        write_json(path, partial)
+        assert json.loads(cli(binary, "summary", path, code=3))["assertion_evaluations"]["incomplete"] == 1
+        for cmd, flag in [("summary", "--human"), ("explain", "--first")]:
+            report = cli(binary, cmd, path, flag, code=3)
+            assert "Baseline failures 0  Network failures 0  Endpoint outages 2 (excluded)" in report
+            assert "Incomplete evaluations 1" in report and "First incomplete check" in report
+
     for mutate in (
         lambda d: swap_targets(d, 0),
         lambda d: swap_targets(d, 5),
@@ -371,6 +413,10 @@ def check_result_validation(binary, diamond, replay, sweep, directory):
         assert [issue["assertion_id"] for issue in summary["affected_assertions"]] == ["a-to-d", "b-to-d"]
     first = failures["resilience"]["cases"][0]
     assert first["failed_requirements"] == ["a-to-d"] and first["preexisting_failures"] == ["b-to-d"]
+    overview = cli(binary, "summary", saved, "--human")
+    assert "baseline failure b-to-d" in overview and "preexisting failure b-to-d" in overview
+    assert "network failure a-to-d" in overview
+    assert overview == cli(binary, "summary", path, "--human")
     assert "network" in cli(binary, "explain", saved, "--assertion", "a-to-d", code=1)
     assert json.loads(cli(binary, "summary", saved))["status"] == "fail"
     for key in ("failed_requirements", "preexisting_failures"):
@@ -390,6 +436,10 @@ def check_result_validation(binary, diamond, replay, sweep, directory):
         write_json(path, partial)
         assert len(json.loads(cli(binary, "summary", path, code=3))["timeline"]) == cases
         assert "test budget reached" in cli(binary, "explain", path, "--assertion", "a-to-d", code=3)
+        for command, option in [("explain", "--first"), ("summary", "--human")]:
+            overview = cli(binary, command, path, option, code=3)
+            assert f"incomplete  {completed}/9 snapshots" in overview and "test budget reached" in overview
+            assert ("Requirements unknown" in overview) == (completed == 0)
         comparison = cli(binary, "compare", replay, path, code=3)
         assert bool(comparison) == bool(completed)
         if cases:

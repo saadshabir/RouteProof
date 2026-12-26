@@ -1,0 +1,33 @@
+schema_version: 1
+name: shared-downstream
+model: ospf_spf_v1
+routers:
+  - {id: r0, router_id: 0.0.0.1}
+  - {id: r1, router_id: 0.0.0.2}
+  - {id: r2, router_id: 0.0.0.3}
+  - {id: r3, router_id: 0.0.0.4}
+  - {id: r4, router_id: 0.0.0.5}
+links:
+  # Three equal-cost interfaces at r0. Two share the same neighbor.
+  - {id: l0, a: r0, b: r1, cost_ab: 1, cost_ba: 7}
+  - {id: l1, a: r0, b: r1, cost_ab: 1, cost_ba: 3}
+  - {id: l2, a: r0, b: r2, cost_ab: 2, cost_ba: 1}
+  - {id: l3, a: r1, b: r3, cost_ab: 2, cost_ba: 8}
+  - {id: l4, a: r2, b: r3, cost_ab: 1, cost_ba: 2}
+  # Every path from r0 to either prefix crosses r3 and l5.
+  - {id: l5, a: r3, b: r4, cost_ab: 4, cost_ba: 1}
+prefixes:
+  - {prefix: 10.0.2.0/24, origin: r4, stub_cost: 3}
+  - {prefix: 10.0.10.0/24, origin: r4, stub_cost: 7}
+events:
+  - {id: lose-tail, seq: 3, at_ns: 0, type: link_down, link: l5}
+  - {id: repeat, seq: 6, at_ns: 0, type: link_down, link: l5}
+  - {id: lose-transit, seq: 9, at_ns: 0, type: router_down, router: r3}
+  - {id: restore-transit, seq: 12, at_ns: 0, type: router_up, router: r3}
+  - {id: restore-tail, seq: 15, at_ns: 0, type: link_up, link: l5}
+  - {id: lose-origin, seq: 18, at_ns: 0, type: router_down, router: r4}
+  - {id: lose-source, seq: 21, at_ns: 0, type: router_down, router: r0}
+  - {id: restore-origin, seq: 24, at_ns: 0, type: router_up, router: r4}
+  - {id: restore-source, seq: 27, at_ns: 0, type: router_up, router: r0}
+assertions:
+  - {id: r0-to-r4, type: must_reach, source: r0, destination: 10.0.2.1, quantifier: all, scope: every_snapshot}

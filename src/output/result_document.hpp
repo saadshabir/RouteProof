@@ -10,9 +10,18 @@
 #include <vector>
 
 namespace routeproof::output::detail {
+// Keys and route pointers borrow the immutable result document.
+using RouteKey = std::pair<std::string_view, std::string_view>;
+using Routes = std::vector<std::pair<RouteKey, const nlohmann::json*>>;
+
 struct Snapshot {
     const nlohmann::json* document;
     std::vector<std::pair<std::string_view, const nlohmann::json*>> assertions;
+    Routes routes;
+    // Borrowed from the physical delta during validation. Empty for baseline and no-ops.
+    std::string_view changed_component{};
+
+    const nlohmann::json* find_route(RouteKey) const;
 };
 
 // Snapshot views borrow the owned JSON. Moving it transfers the underlying
@@ -35,13 +44,9 @@ std::string digest(const nlohmann::json&);
 std::string digest_with_array(const nlohmann::json&, std::string_view field, std::string_view array,
                               std::string& surrounding_fields);
 [[nodiscard]] ResultDocument read_result(const std::filesystem::path&);
-void validate_result(const ResultDocument&);
+void validate_result(ResultDocument&);
 int status_code(std::string_view status);
 
-// Views and route pointers borrow the immutable result document.
-using RouteKey = std::pair<std::string_view, std::string_view>;
-using Routes = std::vector<std::pair<RouteKey, const nlohmann::json*>>;
-Routes index_routes(const nlohmann::json& snapshot);
 using Hop = std::tuple<std::string_view, std::string_view, std::string_view>;
 using Hops = std::set<Hop>;
 Hops index_hops(const nlohmann::json& rows);

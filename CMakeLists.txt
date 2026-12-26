@@ -75,6 +75,7 @@ add_library(routeproof_core STATIC
     src/output/result_document.cpp
     src/output/result_validation.cpp
     src/output/comparison.cpp
+    src/output/human.cpp
     src/bench/measurement.cpp
 )
 
@@ -124,6 +125,7 @@ if(BUILD_TESTING)
     routeproof_add_python_check(replay.independent_replay tests/reference/check_replay.py "${routeproof_cli}")
     routeproof_add_python_check(reports.semantic_comparisons tests/integration/check_comparisons.py
         "${routeproof_cli}" "${CMAKE_CURRENT_SOURCE_DIR}/examples/${routeproof_diamond}")
+    routeproof_add_python_check(reports.operator_workflow tests/reference/check_operator.py "${routeproof_cli}")
     routeproof_add_cpp_check(reports.result_validation routeproof_result_validation_check result_validation.cpp
         "${routeproof_diamond}" nlohmann_json::nlohmann_json)
     target_include_directories(routeproof_result_validation_check PRIVATE src)
@@ -137,6 +139,7 @@ if(BUILD_TESTING)
     set_tests_properties(
         input.input_regressions routing.routing_contract routing.independent_oracle
         replay.replay_checker replay.independent_replay reports.semantic_comparisons reports.result_validation
+        reports.operator_workflow
         resilience.single_failures resilience.independent_oracle frr.offline_harness
         bench.harness_contract workflows.acceptance_contract workflows.launcher_contract
         PROPERTIES TIMEOUT 60)
