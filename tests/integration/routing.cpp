@@ -1,6 +1,7 @@
 #include "routeproof/forwarding/table.hpp"
 #include "routeproof/input/scenario_loader.hpp"
 #include "routeproof/output/baseline.hpp"
+#include "routeproof/output/simulation.hpp"
 #include <algorithm>
 #include <iostream>
 #include <limits>
@@ -15,6 +16,16 @@ template<class Exception, class Function>
 void rejects(Function function, const char* message) {
     try { function(); } catch (const Exception&) { return; }
     throw std::runtime_error(message);
+}
+void require_routing_limit(const routeproof::model::Topology& topology, const routeproof::spf::PhysicalState& state,
+                           const routeproof::forwarding::RoutingLimits& limits, const char* expected) {
+    try {
+        (void)routeproof::forwarding::compute(topology, state, limits);
+    } catch (const routeproof::spf::ResourceLimit& error) {
+        require(std::string(error.what()) == expected, "wrong routing budget failed first");
+        return;
+    }
+    throw std::runtime_error("routing budget did not reject");
 }
 void check_prefix_order() {
     using namespace routeproof;
@@ -62,6 +73,113 @@ assertions:
             !forwarding::lookup(topology, single, source, {0x0a000501U}) &&
             forwarding::lookup(topology, single, source, assertion.destination) == &remaining[1],
             "one active origin must preserve noncontiguous prefix indices");
+}
+void check_source_scratch_limits() {
+    using namespace routeproof;
+    const auto loaded = input::parse_scenario(R"(
+schema_version: 1
+model: ospf_spf_v1
+name: scratch-boundary
+routers:
+  - {id: a, router_id: 0.0.0.1}
+  - {id: b, router_id: 0.0.0.2}
+  - {id: c, router_id: 0.0.0.3}
+  - {id: d, router_id: 0.0.0.4}
+  - {id: e, router_id: 0.0.0.5}
+  - {id: f, router_id: 0.0.0.6}
+links:
+  - {id: ab, a: a, b: b, cost_ab: 1, cost_ba: 2}
+  - {id: bc, a: b, b: c, cost_ab: 1, cost_ba: 3}
+  - {id: cb, a: c, b: b, cost_ab: 2, cost_ba: 1, initial_state: down}
+  - {id: cd, a: c, b: d, cost_ab: 1, cost_ba: 2}
+  - {id: ce, a: c, b: e, cost_ab: 2, cost_ba: 1}
+prefixes:
+  - {prefix: 10.0.0.0/24, origin: a, stub_cost: 1}
+events:
+  - {id: restore, seq: 1, at_ns: 1, type: link_up, link: cb}
+assertions: []
+)");
+    // Only b has ECMP. It stores one first hop for a and two each for
+    // c, d and e, even though none of those three originates a prefix.
+    output::SimulationLimits limits;
+    limits.routing = {5, 4, 7};
+    const auto exact = output::simulate(loaded, limits);
+    require(exact.exit_code == 0 && exact.json == output::simulate(loaded).json,
+            "exact source scratch limit changed canonical replay");
+    limits.routing.max_scratch_next_hops = 6;
+    const auto partial = output::simulate(loaded, limits);
+    require(partial.exit_code == 3 && partial.summary.completed_snapshots == 1 &&
+            partial.json.find("SPF scratch next-hop budget exceeded") != std::string::npos,
+            "restoring a parallel interface must exhaust scratch before publishing the event");
+
+    const auto& topology = loaded.topology;
+    auto state = spf::initial_state(topology);
+    state.administratively_up_links[topology.link_index_by_id.at("cb")] = true;
+    // Source a exhausts the table budget before b can exhaust scratch.
+    require_routing_limit(topology, state, {0, 4, 6}, "forwarding table route/next-hop budget exceeded");
+    state.available_routers[topology.router_index_by_id.at("a")] = false;
+    require(forwarding::compute(topology, state, {0, 0, 6}).route_entries == 0,
+            "unavailable origin consumed forwarding budget");
+    rejects<spf::ResourceLimit>([&] { (void)forwarding::compute(topology, state, {0, 0, 5}); },
+            "no active origins bypassed the per-source scratch limit");
+}
+void check_early_forwarding_limits() {
+    using namespace routeproof;
+    model::Scenario scenario;
+    for (std::uint32_t i = 0; i < 2'002; ++i) {
+        scenario.routers.push_back({"r" + std::to_string(i), i + 1, true});
+    }
+    const auto parallel = [&](model::RouterIndex a, model::RouterIndex b, std::size_t count) {
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto id = "l" + std::to_string(scenario.links.size());
+            scenario.links.push_back({id, a, b, 1, 1, true,
+                id + "@" + scenario.routers[a].id, id + "@" + scenario.routers[b].id});
+        }
+    };
+    // r0 needs 4,002,000 logical hops. Together r0 and r1 need 4,000 routes.
+    parallel(0, 1, 2'001);
+    for (std::uint32_t i = 0; i < 2'000; ++i) {
+        scenario.prefixes.push_back({{{0x0a000000U + i}, 32}, 1, 1});
+    }
+    // A later, disconnected component would merge over a billion duplicate
+    // hops per endpoint. The existing CTest timeout catches a full preflight.
+    parallel(2, 3, 32'000);
+    parallel(3, 4, 32'000);
+    const auto topology = model::build_topology(std::move(scenario));
+    const auto state = spf::initial_state(topology);
+    const auto table_error = "forwarding table route/next-hop budget exceeded";
+    require_routing_limit(topology, state, {}, table_error);
+    require_routing_limit(topology, state, {3'999, 4'002'000}, table_error);
+    // At both exact table limits, r0 and r1 fit. A tighter scratch limit
+    // then rejects r2 on its direct links, before any duplicate merges.
+    require_routing_limit(topology, state, {4'000, 4'002'000, 2'001}, "SPF scratch next-hop budget exceeded");
+}
+void check_sparse_hub() {
+    using namespace routeproof;
+    // The default limit allows 125 interfaces at 32,000 available routers.
+    // Attach a long chain to one spoke so routing from every source would
+    // exceed the existing contract test timeout on debug builds.
+    constexpr std::size_t count = 32'000;
+    model::Scenario scenario;
+    for (std::size_t i = 0; i < count; ++i) {
+        scenario.routers.push_back({"r" + std::to_string(i), static_cast<std::uint32_t>(i + 1), true});
+        if (i == 0) { continue; }
+        const auto parent = i <= 125 || i == count - 1 ? 0 : i - 1;
+        const auto id = "l" + std::to_string(i);
+        scenario.links.push_back({id, parent, i, 1, 2, i != count - 1,
+            id + "@" + scenario.routers[parent].id, id + "@" + scenario.routers[i].id});
+    }
+    scenario.prefixes.push_back({{{0x0a000000U}, 24}, 1, 1});
+    const auto topology = model::build_topology(std::move(scenario));
+    auto state = spf::initial_state(topology);
+    for (const bool up : {false, true}) {
+        state.administratively_up_links.back() = up;
+        const auto tables = forwarding::compute(topology, state);
+        const auto* tail = forwarding::lookup(tables, count - 2, 0);
+        require(tables.route_entries == count - 1 + up && tables.next_hop_references == tables.route_entries - 1 &&
+                tables.routers.back().size() == up && tail && tail->distance_to_origin == 2 * (count - 126) + 1,
+                "crossing the scratch degree bound changed sparse hub routes");
+    }
 }
 void check_mixed_spf_workspace() {
     using namespace routeproof;
@@ -244,6 +362,9 @@ int main(int argc, char** argv) {
         rejects<std::logic_error>([&]{ routeproof::forwarding::validate(topology, state, corrupt); },
             "rank invariant accepted corruption");
         check_prefix_order();
+        check_source_scratch_limits();
+        check_early_forwarding_limits();
+        check_sparse_hub();
         check_mixed_spf_workspace();
         check_unavailable_sources();
         std::cout << "PASS routing contract: shared sets, lookup, connected cost, removal/restoration, resource boundaries, rank/overflow checks, 100000 unavailable sources and state dimensions\n";

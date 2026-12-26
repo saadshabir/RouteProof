@@ -28,7 +28,11 @@ The loader assigns prefix indices in ascending numeric network address order. Ea
 
 Use a directed graph internally. An arc from router `x` to `y` uses the directional cost of `x`'s outgoing interface. Both directions of a physical link are usable only while the link is administratively up and both endpoint routers are available.
 
-When only a subset of available routers originates prefixes, compute distances to each active origin with Dijkstra over the reversed arcs. An outgoing interface is a first hop exactly when its forward cost plus the neighbor's distance equals the source's distance. When the per-source scratch budget may bind or every available router is an origin, run Dijkstra from each available source and propagate first-hop sets over the shortest-path DAG. Both calculations preserve parallel interfaces, sort next hops by `(neighbor, link, interface)`, and omit unreachable prefixes.
+Source SPF runs Dijkstra from each available source and propagates first-hop sets over the shortest-path DAG. Origin SPF runs Dijkstra over reversed arcs from each active prefix origin. An outgoing interface is a first hop exactly when its forward cost plus the neighbor's distance equals the source's distance. Both calculations preserve parallel interfaces, sort next hops by `(neighbor, link, interface)`, and omit unreachable prefixes.
+
+The per-source scratch limit applies in both modes, including to routers without prefixes. With `A` available routers and `D` operational outgoing interfaces at a source, at most `D × (A − 1)` first-hop references can propagate from that source. Each usable parallel interface counts separately. When this bound exceeds the limit, RouteProof checks actual usage for that source with source SPF before routing by origin. It chooses source SPF for the whole snapshot if the checks plus active origins would require at least `A` traversals.
+
+Exact checks run in source order and count the routes and logical next-hop references required by the checked sources. If those sources alone exceed either forwarding budget, routing stops immediately. Skipped sources cannot exhaust scratch. If a check exhausts scratch, RouteProof falls back to source SPF to determine whether an earlier skipped source exceeded a forwarding budget first.
 
 For the FRR-compatible profile, validate this conservative bound before calculation:
 

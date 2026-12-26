@@ -3,40 +3,78 @@
 
 namespace routeproof::forwarding {
 namespace {
-void check_route_budget(const Tables& tables, const RoutingLimits& limits,
-                        std::size_t route_count, std::size_t hops_per_route) {
-    if (route_count > limits.max_route_entries - tables.route_entries ||
-        (route_count && hops_per_route > (limits.max_next_hop_references - tables.next_hop_references) / route_count)) {
+using SharedHops = std::shared_ptr<const spf::NextHopSet>;
+
+void charge_routes(Tables& tables, const RoutingLimits& limits, std::size_t count, std::size_t width) {
+    if (count == 0) { return; }
+    if (count > limits.max_route_entries - tables.route_entries ||
+        width > (limits.max_next_hop_references - tables.next_hop_references) / count) {
         throw spf::ResourceLimit("forwarding table route/next-hop budget exceeded");
     }
+    tables.route_entries += count;
+    tables.next_hop_references += count * width;
+}
+
+// Each reachable source/origin pair owns one set, but every prefix charges
+// its full width against the logical next-hop budget.
+SharedHops charge_origin(Tables& tables, const RoutingLimits& limits, std::size_t count,
+                         bool local, const spf::NextHopSet& first_hops, const SharedHops& empty) {
+    if (count == 0) { return {}; }
+    if (!local && first_hops.empty()) {
+        throw std::logic_error("reachable remote origin has no first hops");
+    }
+    charge_routes(tables, limits, count, first_hops.size());
+    return local ? empty : std::make_shared<const spf::NextHopSet>(first_hops);
 }
 
 void append_route(Tables& tables, model::RouterIndex source, model::PrefixIndex index,
-                  const model::Prefix& prefix, spf::Distance distance, const spf::NextHopSet& first_hops,
-                  std::shared_ptr<const spf::NextHopSet>& shared) {
-    const bool local = source == prefix.origin;
-    const auto size = first_hops.size();
-    if (!local && size == 0) {
-        throw std::logic_error("reachable remote origin has no first hops");
-    }
-    if (!shared) { shared = std::make_shared<const spf::NextHopSet>(first_hops); }
+                  const model::Prefix& prefix, spf::Distance distance, const SharedHops& hops) {
     const auto protocol_cost = spf::checked_add(distance, prefix.stub_cost);
     if (protocol_cost >= 0x00ffffffU) { throw std::overflow_error("route cost reaches OSPF infinity"); }
+    const bool local = source == prefix.origin;
     tables.routers[source].push_back(Route{index, local ? RouteKind::connected : RouteKind::ospf,
-        distance, local ? 0U : protocol_cost, protocol_cost, shared});
-    ++tables.route_entries;
-    tables.next_hop_references += size;
+        distance, local ? 0U : protocol_cost, protocol_cost, hops});
 }
 
-bool scratch_budget_cannot_bind(const model::Topology& topology, const spf::PhysicalState& state,
-                                std::size_t available, std::size_t limit) {
-    // A source can propagate at most one first hop per outgoing interface to
-    // each other available router. Use source SPF when that bound exceeds the
-    // limit, so even tight custom budgets retain their original behavior.
-    const auto degree_limit = available > 1 ? limit / (available - 1) : limit;
+bool use_origin_spf(const model::Topology& topology, const spf::PhysicalState& state,
+                    std::size_t available, std::size_t origins, const RoutingLimits& limits) {
+    if (origins == available) { return false; }
+    if (available == 1) { return true; }
+
+    // Each other available router can inherit at most one first hop per
+    // operational outgoing interface. Divide to avoid overflowing the product.
+    const auto degree_limit = limits.max_scratch_next_hops / (available - 1);
+    std::vector<model::RouterIndex> uncertain;
     for (model::RouterIndex source = 0; source < state.available_routers.size(); ++source) {
-        if (available > 1 && state.available_routers[source] && topology.adjacency[source].size() > degree_limit) {
+        const auto& arcs = topology.adjacency[source];
+        if (!state.available_routers[source] || arcs.size() <= degree_limit) { continue; }
+        std::size_t degree = 0;
+        for (const auto& arc : arcs) {
+            if (!state.administratively_up_links[arc.link] || !state.available_routers[arc.neighbor]) { continue; }
+            if (++degree > degree_limit) {
+                uncertain.push_back(source);
+                break;
+            }
+        }
+        // Exact checks plus reverse SPF must save at least one traversal.
+        if (uncertain.size() >= available - origins) { return false; }
+    }
+
+    spf::Workspace scratch;
+    Tables minimum;
+    for (const auto source : uncertain) {
+        try {
+            spf::compute(topology, state, source, scratch, limits.max_scratch_next_hops);
+        } catch (const spf::ResourceLimit&) {
+            // An earlier skipped source might have exhausted a table budget.
             return false;
+        }
+        // Checked sources alone give a lower bound on table usage. They run
+        // in source order and skipped sources cannot exhaust scratch, so a
+        // table failure here is final. No routes or hop sets need copying.
+        for (const auto origin : scratch.order) {
+            charge_routes(minimum, limits, topology.prefixes_by_origin[origin].size(),
+                          scratch.first_hops[origin].size());
         }
     }
     return true;
@@ -44,7 +82,7 @@ bool scratch_budget_cannot_bind(const model::Topology& topology, const spf::Phys
 
 void compute_by_origin(const model::Topology& topology, const spf::PhysicalState& state,
                        const RoutingLimits& limits, const std::vector<model::RouterIndex>& origins,
-                       const std::shared_ptr<const spf::NextHopSet>& empty, Tables& tables) {
+                       const SharedHops& empty, Tables& tables) {
     spf::Workspace scratch;
     spf::NextHopSet first_hops;
     for (const auto origin : origins) {
@@ -63,17 +101,49 @@ void compute_by_origin(const model::Topology& topology, const spf::PhysicalState
                     }
                 }
             }
-            auto shared = source == origin ? empty : nullptr;
-            check_route_budget(tables, limits, prefixes.size(), first_hops.size());
+            const auto hops = charge_origin(tables, limits, prefixes.size(), source == origin, first_hops, empty);
             if (origins.size() == 1) { tables.routers[source].reserve(prefixes.size()); }
             for (const auto index : prefixes) {
-                append_route(tables, source, index, topology.scenario.prefixes[index],
-                             distance, first_hops, shared);
+                append_route(tables, source, index, topology.scenario.prefixes[index], distance, hops);
             }
         }
     }
     if (origins.size() > 1) {
-        for (auto& entries : tables.routers) {
+        for (auto& entries : tables.routers) { std::ranges::sort(entries, {}, &Route::prefix); }
+    }
+}
+
+void compute_by_source(const model::Topology& topology, const spf::PhysicalState& state,
+                       const RoutingLimits& limits, const SharedHops& empty, Tables& tables) {
+    spf::Workspace scratch;
+    std::vector<SharedHops> shared(tables.routers.size());
+    const auto& prefixes = topology.scenario.prefixes;
+    for (model::RouterIndex source = 0; source < tables.routers.size(); ++source) {
+        if (!state.available_routers[source]) { continue; }
+        spf::compute(topology, state, source, scratch, limits.max_scratch_next_hops);
+        const auto before = tables.route_entries;
+        for (const auto origin : scratch.order) {
+            const auto count = topology.prefixes_by_origin[origin].size();
+            shared[origin] = charge_origin(tables, limits, count, source == origin,
+                                           scratch.first_hops[origin], empty);
+        }
+        const auto reachable = tables.route_entries - before;
+        auto& entries = tables.routers[source];
+        entries.reserve(reachable);
+        const auto append = [&](model::PrefixIndex index) {
+            const auto origin = prefixes[index].origin;
+            append_route(tables, source, index, prefixes[index], scratch.distances[origin], shared[origin]);
+        };
+        if (reachable >= prefixes.size() - reachable) {
+            // Scan numeric indices directly for dense tables.
+            for (model::PrefixIndex index = 0; index < prefixes.size(); ++index) {
+                if (scratch.distances[prefixes[index].origin] != spf::infinity) { append(index); }
+            }
+        } else {
+            // Avoid scanning unrelated prefixes in small components.
+            for (const auto origin : scratch.order) {
+                for (const auto index : topology.prefixes_by_origin[origin]) { append(index); }
+            }
             std::ranges::sort(entries, {}, &Route::prefix);
         }
     }
@@ -108,46 +178,11 @@ Tables compute(const model::Topology& topology, const spf::PhysicalState& state,
         ++available;
         if (!topology.prefixes_by_origin[router].empty()) { origins.push_back(router); }
     }
-    if (origins.size() < available && scratch_budget_cannot_bind(topology, state, available, limits.max_scratch_next_hops)) {
+    if (available == 0) { return tables; }
+    if (use_origin_spf(topology, state, available, origins.size(), limits)) {
         compute_by_origin(topology, state, limits, origins, empty, tables);
-        validate(topology, state, tables);
-        return tables;
-    }
-
-    spf::Workspace scratch;
-    std::vector<std::shared_ptr<const spf::NextHopSet>> shared;
-    for (model::RouterIndex source = 0; source < tables.routers.size(); ++source) {
-        if (!state.available_routers[source]) {
-            continue;
-        }
-        spf::compute(topology, state, source, scratch, limits.max_scratch_next_hops);
-        shared.resize(tables.routers.size());
-        std::size_t reachable_prefixes = 0;
-        for (const auto origin : scratch.order) {
-            shared[origin].reset();
-            reachable_prefixes += topology.prefixes_by_origin[origin].size();
-        }
-        const auto append = [&](model::PrefixIndex index) {
-            const auto& prefix = topology.scenario.prefixes[index];
-            const auto distance = scratch.distances[prefix.origin];
-            if (distance == spf::infinity) { return; }
-            auto& hops = shared[prefix.origin];
-            if (source == prefix.origin) { hops = empty; }
-            const auto& first_hops = scratch.first_hops[prefix.origin];
-            check_route_budget(tables, limits, 1, first_hops.size());
-            append_route(tables, source, index, prefix, distance, first_hops, hops);
-        };
-        if (reachable_prefixes >= topology.scenario.prefixes.size() - reachable_prefixes) {
-            // Dense tables can be built in prefix order without sorting.
-            for (model::PrefixIndex index = 0; index < topology.scenario.prefixes.size(); ++index) { append(index); }
-        } else {
-            // SPF gives us the reachable origins. Visit only their prefixes,
-            // then restore the prefix-index order required by lookup().
-            for (const auto origin : scratch.order) {
-                for (const auto index : topology.prefixes_by_origin[origin]) { append(index); }
-            }
-            std::ranges::sort(tables.routers[source], {}, &Route::prefix);
-        }
+    } else {
+        compute_by_source(topology, state, limits, empty, tables);
     }
     validate(topology, state, tables);
     return tables;

@@ -56,6 +56,45 @@ Checkpoint summaries include declared, attempted and completed cell counts. A
 sweep is complete only after every declared cell completes, including when an
 interruption occurs between cells.
 
+## SPF selection near the scratch limit
+
+Run the threshold cases separately from the frozen simulation profiles. Pass
+one or more Release binaries to check identical canonical output for each input.
+
+```sh
+python3 tools/bench/measure_spf.py build/host-release/routeproof --repeats 9
+```
+
+Each case starts with a hub, 1,999 spokes and one prefix on a spoke. With
+2,002 available routers, the default scratch budget guarantees room for
+1,999 interfaces per source. Moving a down link from a spoke to the hub
+leaves the usable graph unchanged. An up link to an unavailable peer also
+leaves it unchanged. Adding an isolated available router lowers the guaranteed
+degree to 1,998, so only the hub needs an exact source SPF check.
+
+Median `routes --timing` compute time in milliseconds on macOS arm64 with
+Apple Clang 21 Release, one warmup and nine samples per binary, alternating
+binary order. These measurements exclude parsing and serialization. Background
+load was uncontrolled.
+
+| Case | Available routers | Hub operational degree | Before (`ce1a73e`) | Phase 4 |
+|---|---:|---:|---:|---:|
+| Down link at a spoke | 2,002 | 1,999 | 0.172 | 0.170 |
+| Down link at the hub | 2,002 | 1,999 | 121.588 | 0.170 |
+| Unavailable peer at the hub | 2,002 | 1,999 | 124.228 | 0.173 |
+| Extra isolated router | 2,003 | 1,999 | 134.159 | 0.288 |
+| Extra active spoke | 2,002 | 2,000 | 125.144 | 0.308 |
+
+The first four cases produced the same 2,000 route rows. The isolated-router
+case added about 0.12 ms over the control for one exact check and the extra
+router. The last case added one route. These are workload-specific timings.
+
+Source SPF retains separate dense and fragmented table construction. A trial
+that sorted every table took 12.64 ms on an 80-router chain with 32 interleaved
+prefixes per router. Scanning prefixes in numeric order and reserving the
+reachable table size took 6.04 ms (five-sample medians). For fragmented
+networks, visiting only reachable origins avoids scanning unrelated prefixes.
+
 ## Saved-result readers
 
 Run the reader benchmark separately from the frozen simulation profiles.
