@@ -11,6 +11,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def ctest_parallel_args(preset, jobs, env):
+    # Keep memory-intensive sanitizer tests serial unless explicitly overridden.
+    if preset == 'host-sanitizers' or 'CTEST_PARALLEL_LEVEL' in env:
+        return []
+    return ['--parallel', str(min(jobs, 4))]
+
+
 def verify(args):
     source, out = args.source.resolve(), args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -73,7 +80,8 @@ def verify(args):
                 report['sanitizer_options'] = {key: env[key] for key in ('ASAN_OPTIONS', 'UBSAN_OPTIONS')}
             command(['cmake', '--preset', preset, *cache_args], name + '-configure', env=env)
             command(['cmake', '--build', '--preset', preset, '--parallel', str(args.jobs)], name + '-build', env=env)
-            command(['ctest', '--test-dir', str(build), '--output-on-failure'], name + '-tests', env=env)
+            command(['ctest', '--test-dir', str(build), '--output-on-failure', '--no-tests=error',
+                     *ctest_parallel_args(preset, args.jobs, env)], name + '-tests', env=env)
             command([str(build / 'routeproof'), '--version'], name + '-version', env=env)
             command([sys.executable, str(source / 'tools/demo.py'), '--binary', str(build / 'routeproof'),
                      '--out', str(out / (name + '-diamond'))], name + '-diamond-demo', env=env)
@@ -111,7 +119,9 @@ def main():
     parser.add_argument('--clang-cxx', type=Path)
     parser.add_argument('--dependency-cache', type=Path)
     parser.add_argument('--sanitizers', action='store_true')
-    parser.add_argument('--jobs', type=int, default=4)
+    parser.add_argument('--jobs', type=int, default=4,
+                        help='build jobs (default 4), also used for non-sanitizer tests up to 4 jobs '
+                             'unless CTEST_PARALLEL_LEVEL is set')
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error('--jobs must be positive')

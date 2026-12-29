@@ -36,7 +36,8 @@ def canonical(path):
 
 def simulation(path, out):
     result = subprocess.run([BINARY, 'simulate', str(path), '--out', str(out)], capture_output=True, text=True)
-    assert result.returncode in (0, 1), result.stderr
+    if result.returncode not in (0, 1):
+        raise AssertionError((result.returncode, result.stderr))
     return json.loads((out / 'result.json').read_text())
 
 

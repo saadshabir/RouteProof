@@ -13,6 +13,10 @@ import sys
 import tempfile
 from pathlib import Path
 
+# All reference checks import this oracle, including the replay and N-1 verifiers.
+if not __debug__:
+    raise SystemExit('Reference checks require assertions. Remove -O/-OO and unset PYTHONOPTIMIZE.')
+
 ROOT = Path(__file__).resolve().parents[2]
 
 

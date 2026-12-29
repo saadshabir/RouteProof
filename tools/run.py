@@ -4,7 +4,7 @@
 Usage: python3 tools/run.py COMMAND [ARGS...]
 
   demo --out DIR       Run and verify the diamond example
-  test                 Build and run all acceptance checks
+  test [CTEST_ARGS]    Run acceptance checks (4 jobs by default, -j1 for serial)
   build                Build the Release executable
   frr [ARGS...]        Run the FRR matrix (live labs require Linux)
   bench [ARGS...]      Run the source benchmark harness
@@ -75,9 +75,10 @@ def configuration(cache):
             stat = path.stat()
             executables[name] = [str(path), stat.st_size, stat.st_mtime_ns]
     # Presets/toolchains can read arbitrary environment variables. Conservatively
-    # invalidate on all changes except shell bookkeeping.
+    # invalidate on all changes except shell bookkeeping and the per-invocation
+    # Codex trace ID. Presets and toolchains must not use those as build inputs.
     environment = {key: value for key, value in os.environ.items()
-                   if key not in ('PWD', 'OLDPWD', 'SHLVL', '_')}
+                   if key not in ('PWD', 'OLDPWD', 'SHLVL', '_', 'CODEX_TOOL_CALL_ID')}
     hashed_environment = hashlib.sha256(json.dumps(environment, sort_keys=True).encode()).hexdigest()
     return {'version': 1, 'files': files, 'executables': executables,
             'environment_sha256': hashed_environment, 'selectors': environment_selectors()}
@@ -149,6 +150,8 @@ def main(argv):
         if argv[0] == 'build':
             return 0
         if argv[0] == 'test':
+            # Let CTest handle explicit -j/--parallel overrides as usual.
+            os.environ.setdefault('CTEST_PARALLEL_LEVEL', '4')
             command = ['ctest', '--test-dir', str(BUILD), '--output-on-failure', '--no-tests=error', *argv[1:]]
             os.execvp(command[0], command)
         if argv[0] in ('demo', 'frr', 'bench'):

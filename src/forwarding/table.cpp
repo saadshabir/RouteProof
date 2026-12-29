@@ -1,4 +1,4 @@
-#include "routeproof/forwarding/table.hpp"
+#include "lookup.hpp"
 #include <algorithm>
 
 namespace routeproof::forwarding {
@@ -162,6 +162,29 @@ const Route* lookup(const model::Topology& topology, const Tables& tables,
     const auto prefix = topology.scenario.prefix_containing(destination);
     return prefix ? lookup(tables, router, *prefix) : nullptr;
 }
+Tables baseline_for_origin(const model::Topology& topology, model::RouterIndex origin) {
+    const auto state = spf::initial_state(topology);
+    const RoutingLimits limits;
+    const auto routers = topology.scenario.routers.size();
+    const auto prefixes = topology.scenario.prefixes.size();
+    // Preserve full-baseline failures, including scratch failures at unrelated
+    // sources. Each prefix uses at most one route per router and one next hop
+    // per directed arc. Each outgoing interface can reach at most R-1 peers.
+    if (!prefixes || routers > limits.max_route_entries / prefixes ||
+        topology.scenario.links.size() > limits.max_next_hop_references / prefixes / 2 ||
+        (routers > 1 && std::ranges::any_of(topology.adjacency, [&](const auto& arcs) {
+            return arcs.size() > limits.max_scratch_next_hops / (routers - 1);
+        }))) {
+        return compute(topology, state, limits);
+    }
+
+    Tables tables;
+    tables.routers.resize(routers);
+    compute_by_origin(topology, state, limits, {origin}, std::make_shared<const spf::NextHopSet>(), tables);
+    validate(topology, state, tables);
+    return tables;
+}
+
 Tables compute(const model::Topology& topology, const spf::PhysicalState& state,
                const RoutingLimits& limits) {
     if (state.available_routers.size() != topology.scenario.routers.size() ||

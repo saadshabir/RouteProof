@@ -11,6 +11,9 @@ import subprocess
 import sys
 import tempfile
 
+if not __debug__:
+    raise SystemExit('Input checks require assertions. Remove -O/-OO and unset PYTHONOPTIMIZE.')
+
 ROOT = Path(__file__).resolve().parents[2]
 BASE = {
     "schema_version": 1,

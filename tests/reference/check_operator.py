@@ -78,6 +78,13 @@ def run(directory):
     reverse = routes(parallel, 'r1', '10.0.0.1')
     assert 'Unselected via r0 on l0@r1  outbound 7, reverse 2  distance 7 + 0 = 7 (higher cost)' in reverse
     assert 'Selected via r0 on l1@r1  outbound 3, reverse 2  distance 3 + 0 = 3' in reverse
+    endpoints = json.loads(parallel.read_bytes())
+    unavailable = directory / 'unavailable.json'
+    endpoints['routers'][2]['initial_state'] = 'down'
+    unavailable.write_text(json.dumps(endpoints))
+    assert 'Destination origin down' in routes(unavailable, 'r0', '10.0.2.1')
+    assert 'Source down' in routes(unavailable, 'r2', '10.0.2.1')
+    assert 'neighbor down' in routes(unavailable, 'r0', '10.0.1.1')
     for source, address in [('unknown', '10.0.2.1'), ('r0', '10.0.02.1'), ('r0', '10.0.3.1')]:
         assert not routes(shared, source, address, code=2)
     assert not cli('routes', shared, '--from', 'r0', code=2).stdout

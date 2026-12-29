@@ -2,6 +2,7 @@
 """Protect the checked demo and Linux acceptance evidence contracts."""
 import copy
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -20,6 +21,24 @@ BINARY = Path(sys.argv.pop(1)).resolve()
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_assertion_based_checks_refuse_optimized_python(self):
+        for script in ('tools/input/validate_regressions.py', 'tests/installation/check_install.py',
+                       'tests/integration/check_comparisons.py', 'tests/reference/check_routing.py',
+                       'tests/reference/check_replay.py', 'tests/reference/check_single_failures.py',
+                       'tests/reference/check_operator.py'):
+            with self.subTest(script=script):
+                result = subprocess.run([sys.executable, '-O', str(ROOT / script)],
+                                        capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('PYTHONOPTIMIZE', result.stderr)
+
+    def test_checkout_test_parallelism(self):
+        parallel = verify_checkout.ctest_parallel_args
+        self.assertEqual(parallel('host-release', 1, {}), ['--parallel', '1'])
+        self.assertEqual(parallel('gcc-debug', 8, {}), ['--parallel', '4'])
+        self.assertEqual(parallel('clang-debug', 4, {'CTEST_PARALLEL_LEVEL': '2'}), [])
+        self.assertEqual(parallel('host-sanitizers', 4, {}), [])
+
     def test_dependency_cache_rejects_a_checkout_matching_a_moved_tag(self):
         with tempfile.TemporaryDirectory() as name:
             tmp = Path(name)

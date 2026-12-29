@@ -59,6 +59,15 @@ in plain text. Supply the source router ID and a canonical IPv4 address in a
 declared prefix. Invalid selectors exit 2. A completed lookup exits 0 even if
 the source or origin is down or the route is absent.
 
+The lookup uses the same routing limits as a full baseline. It computes
+routes only to the selected origin when conservative bounds guarantee
+that the entire baseline fits. With R routers, P prefixes and L links,
+those bounds are R × P route entries, 2 × L × P next-hop references and
+D × (R − 1) scratch references per source with D outgoing interfaces.
+The bounds count even unavailable routers and down links. If any bound
+exceeds its limit, RouteProof computes the full baseline. Actual exhaustion
+at any source or origin still exits 3.
+
 For a remote destination the report lists outgoing interfaces individually.
 It marks the installed next hops and shows the outgoing cost plus the
 neighbor's distance to the origin, before the stub cost. The reverse cost

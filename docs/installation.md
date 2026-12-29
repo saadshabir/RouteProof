@@ -24,9 +24,14 @@ routeproof validate "$examples/diamond-failures.yaml"
 With a multi-config generator, omit `-DCMAKE_BUILD_TYPE=Release` at configure time.
 The `--config Release` arguments select the configuration for build and install.
 
+RouteProof and yaml-cpp use private precompiled headers to speed up builds.
+To reduce build cache size or troubleshoot compiler issues, add
+`-DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON` to the CMake configure command.
+
 Pass `-DBUILD_TESTING=ON` to enable the acceptance suite in a plain CMake build.
 The test presets enable it by default. The suite and source workflow tools
-require Python 3.9+.
+require Python 3.9+. Tests that rely on Python assertions stop immediately
+if optimization is enabled. Omit `-O` and `-OO` and unset `PYTHONOPTIMIZE`.
 
 `--prefix` chooses the destination at installation time; `DESTDIR` staging and
 the standard `CMAKE_INSTALL_BINDIR`, `CMAKE_INSTALL_DATADIR` and
@@ -91,12 +96,20 @@ both a staged installation and the extracted archive.
 
 ## Source launcher and benchmarks
 
-The development launcher remains `python3 tools/run.py`; it builds the Release
-executable incrementally before dispatching commands. `demo`, `test`, `frr` and
-`bench` are source workflow tools. The `test` command enables the acceptance
-suite in the launcher's build directory. By default, an empty CTest selection
-returns an error.
-Run benchmarks with:
+The development launcher `python3 tools/run.py` builds the Release executable
+incrementally before dispatching commands. Custom presets and toolchains
+should avoid using `PWD`, `OLDPWD`, `SHLVL`, `_` or `CODEX_TOOL_CALL_ID` as
+build inputs. Changes to those variables alone skip reconfiguration.
+
+`python3 tools/run.py test` enables the acceptance suite and forwards any
+extra arguments to CTest. For example, `python3 tools/run.py test -j1 -R routing`
+runs just the routing groups serially. An empty selection returns an error
+by default. The launcher defaults to four test jobs. For clean builds,
+`tools/verify_checkout.py` uses up to four test jobs based on `--jobs` and
+runs sanitizer tests serially. Set `CTEST_PARALLEL_LEVEL` to override either
+tool's test defaults.
+
+Run benchmarks from a checkout with either command.
 
 ```sh
 python3 tools/run.py bench --profile benchmarks/profiles/sparse-small.json --out results/bench

@@ -10,6 +10,9 @@ import subprocess
 import sys
 import tempfile
 
+if not __debug__:
+    raise SystemExit('Comparison checks require assertions. Remove -O/-OO and unset PYTHONOPTIMIZE.')
+
 
 def cli(binary, *args, code=0):
     result = subprocess.run([binary, *map(str, args)], capture_output=True, text=True, timeout=20)
