@@ -209,9 +209,14 @@ interface remains distinct. Only supported default-VRF metadata and OSPF router
 calculation rows may accompany prefix keys. Error objects, unknown fields, and
 wrapped VRF/route envelopes fail explicitly; they cannot become empty tables.
 
+An empty kernel route list is valid. Before filtering routes, the adapter checks
+each row for a `dst` string containing `default`, an IPv4 host address, or a
+canonical IPv4 prefix. A missing or malformed destination invalidates the poll
+even when the expected route is absent.
+
 The comparison domain is exactly the declared destination prefixes. Generated
-transit routes and unrelated management/kernel-local routes are excluded in
-advance. Unexpected OSPF destinations outside the generated domain are retained
+transit routes and unrelated management/kernel-local routes are excluded from
+comparison. Unexpected OSPF destinations outside the generated domain are retained
 as explicit errors. Within the domain, absent/extra selected routes, wrong costs,
 and missing/extra next-hop interfaces produce mismatch records. Local connected
 attachments and unavailable origins/routers are checked explicitly.

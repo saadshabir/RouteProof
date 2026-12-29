@@ -65,6 +65,41 @@ def check_impacts(saved, overview):
             assert not cli(*args, code=2).stdout
 
 
+def check_sweep_routes(saved, overview):
+    # Use the sweep without assertions so only the route table changes.
+    original = json.loads(saved.read_bytes())
+    baseline = original['snapshots'][0]['routes']
+    remote = next(row for row in baseline if row['router'] == 'r0')
+    connected = next(row for row in baseline if row['router'] == 'r4')
+    path = saved.with_name('supplied.json')
+
+    def supplied(target, extra=None):
+        result = check_replay.result_without_hashes(original)
+        index = next(i for i, case in enumerate(result['resilience']['cases'])
+                     if case['failure']['target'] == target)
+        snapshot = result['snapshots'][index + 1]
+        rows = snapshot['routes']
+        rows.reverse()
+        if extra is not None:
+            rows.append(extra)
+        state = {k: snapshot[k] for k in ('available_routers', 'administratively_up_links', 'routes')}
+        snapshot['sha256'] = check_replay.digest(state)
+        result['events'][index].update(snapshot_sha256=snapshot['sha256'], route_entries=len(rows),
+                                       next_hop_references=sum(len(row['next_hops']) for row in rows))
+        check_replay.add_result_hashes(result)
+        path.write_bytes(check_replay.canonical(result))
+
+    supplied('l0')
+    assert cli('summary', path, '--human').stdout == overview
+    for target, row in [('r0', remote), ('r4', remote), ('r4', connected)]:
+        supplied(target, row)
+        assert 'failed endpoint' in cli('summary', path, code=2).stderr
+    # A new key sorted inside the baseline and one beyond its last row.
+    for row in (remote, connected):
+        supplied('l0', dict(row, prefix='10.0.3.0/24'))
+        assert 'unexpected N-1 route' in cli('summary', path, code=2).stderr
+
+
 def run(directory):
     diamond = EXAMPLES / 'diamond-failures.yaml'
     shared = EXAMPLES / 'shared-downstream.yaml'
@@ -154,6 +189,7 @@ def run(directory):
     overview = cli('summary', empty / 'result.json', '--human').stdout
     assert 'Declared requirements 0' in overview and 'No reachability requirements were evaluated' in overview
     assert 'routes lost 8' in overview and 'All retained checks passed' not in overview
+    check_sweep_routes(empty / 'result.json', overview)
 
     normalized['links'][5]['initial_state'] = 'down'
     source.write_text(json.dumps(normalized))

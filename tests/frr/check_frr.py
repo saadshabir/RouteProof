@@ -264,6 +264,17 @@ class HarnessTests(unittest.TestCase):
                 with self.assertRaises(ObservationError):
                     normalize_ospf('a', {key: value}, self.mapping)
 
+    def test_kernel_destinations_cannot_hide_malformed_evidence_as_absence(self):
+        unrelated = [{'dst': 'default'}, {'dst': '192.0.2.0/24'}, {'dst': '192.0.2.1'}]
+        self.assertEqual(normalize_kernel('a', [], self.mapping), [])
+        self.assertEqual(normalize_kernel('a', unrelated, self.mapping), [])
+        for row in [None, {}, {'error': 'failed'}, {'dst': None}, {'dst': ''},
+                    {'dst': False}, {'dst': 42}, {'dst': []}, {'dst': {}},
+                    {'dst': ' '}, {'dst': 'invalid'}, {'dst': '::1'}, {'dst': '192.0.2.1/24'},
+                    {'dst': '192.0.2.0/33'}, {'dst': '192.0.2.0/255.255.255.0'}]:
+            with self.subTest(row=row), self.assertRaises(ObservationError):
+                normalize_kernel('a', [*unrelated, row], self.mapping)
+
     def test_generated_kernel_routes_require_inline_next_hops(self):
         for info in self.mapping['routers'].values():
             config = (self.directory / 'lab' / info['node'] / 'frr.conf').read_text()
