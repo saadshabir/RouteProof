@@ -48,7 +48,13 @@
   "allOf": [{
     "if": { "properties": { "status": { "const": "incomplete" } } },
     "then": { "required": ["incomplete_reason", "completed_snapshots", "requested_snapshots"] },
-    "else": { "properties": { "snapshots": { "minItems": 1 } } }
+    "else": {
+      "properties": {
+        "incomplete_reason": false,
+        "completed_snapshots": { "minimum": 1 },
+        "snapshots": { "minItems": 1 }
+      }
+    }
   }, {
     "if": { "required": ["analysis_mode"] },
     "then": {

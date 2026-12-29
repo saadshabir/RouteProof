@@ -304,36 +304,38 @@ def run(binaries):
         directory = Path(temporary)
         source = directory/'scenario.json'
         for case in trace_cases(binaries[0]):
-            outputs = []
-            for binary in binaries:
-                for variant_index, variant in enumerate((case, permuted(case), copy.deepcopy(case))):
+            for binary_index, binary in enumerate(binaries):
+                for variant_index, variant in enumerate((case, permuted(case), case)):
                     if variant_index == 1:
                         variant['events'].reverse()
                         variant['assertions'].reverse()
                     source.write_text(json.dumps(variant))
-                    out = directory/f'run-{len(outputs)}-{count}'
+                    out = directory/f'run-{count}-{binary_index}-{variant_index}'
                     process = subprocess.run([binary, 'simulate', str(source), '--out', str(out)],
                                              capture_output=True, text=True, timeout=10)
                     assert process.returncode in (0, 1), (case['name'], process.stderr)
                     raw = (out/'result.json').read_bytes()
-                    result = json.loads(raw)
                     normalized = subprocess.run([binary, 'validate', str(source), '--normalized'],
                                                 capture_output=True, text=True, timeout=10, check=True)
-                    checked = verify(result, json.loads(normalized.stdout))
+                    # Verify once, then compare both inputs to the oracle on every repeat.
+                    if binary_index == variant_index == 0:
+                        original, scenario_text = raw, normalized.stdout
+                        result = json.loads(original)
+                        checked = verify(result, json.loads(scenario_text))
+                    else:
+                        assert raw == original, f"canonical replay changed: {case['name']}"
+                        assert normalized.stdout == scenario_text, f"normalized input changed: {case['name']}"
                     assert process.returncode == (1 if result['status'] == 'fail' else 0)
                     run = json.loads((out/'run.json').read_text())
                     assert run['schema_version'] == 1 and run['simulation_ns'] >= 0
-                    outputs.append(raw)
-            assert all(raw == outputs[0] for raw in outputs), f"canonical replay changed: {case['name']}"
-            corpus.update(outputs[0])
+            corpus.update(original)
             snapshots += checked[0]
             failures += checked[1]
             count += 1
             if count == 1:
-                result = json.loads(outputs[0])
                 a_hops = [[h['link'] for r in s['routes'] if r['router'] == 'a' for h in r['next_hops']] for s in result['snapshots']]
                 assert a_hops == [['ab','ac'],['ac'],[],['ab'],[],['ab']]
-                target = directory/'run-0-0/result.json'
+                target = directory/'run-0-0-0/result.json'
                 explanation = subprocess.run([binaries[0], 'explain', str(target), '--assertion', 'a-to-d'],
                                              capture_output=True, text=True, timeout=10)
                 assert explanation.returncode == 1 and 'frontier:' in explanation.stdout and 'destination_down' in explanation.stdout
@@ -341,14 +343,14 @@ def run(binaries):
                 assert unknown.returncode == 2
                 check_explain_regressions(binaries[0], result, directory)
                 # Corrupted results, duplicate keys, and unsupported schema fail explicitly.
-                for broken in (outputs[0].decode().replace('"status":"fail"', '"status":"pass"', 1),
+                for broken in (original.decode().replace('"status":"fail"', '"status":"pass"', 1),
                                '{"schema_version":1,"schema_version":1}', '{"schema_version":2,"model":"ospf_spf_v1"}', '['*130 + '0' + ']'*130):
                     bad = directory/'bad.json'; bad.write_text(broken)
                     process = subprocess.run([binaries[0], 'explain', str(bad), '--assertion', 'a-to-d'], capture_output=True,text=True,timeout=10)
                     assert process.returncode == 2, process.stderr
                 # Existing artifacts are preserved and invalid input creates no result.
                 process = subprocess.run([binaries[0], 'simulate', str(source), '--out', str(target.parent)],capture_output=True,text=True,timeout=10)
-                assert process.returncode == 3 and target.read_bytes() == outputs[0]
+                assert process.returncode == 3 and target.read_bytes() == original
                 bad = directory/'invalid.json'; bad.write_text('{}')
                 process = subprocess.run([binaries[0], 'simulate', str(bad), '--out', str(directory/'invalid-out')],capture_output=True,text=True,timeout=10)
                 assert process.returncode == 2 and not (directory/'invalid-out').exists()

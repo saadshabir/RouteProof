@@ -60,7 +60,7 @@ def verify(result, normalized):
             assert event['snapshot_sha256'] == snapshot['sha256']
         else:
             assert snapshot['id'] == 'baseline' and snapshot['event_id'] is None and snapshot['sequence'] is None
-        expected = oracle(state)
+        expected = oracle(state) if index else baseline_rows
         physical = {key: snapshot[key] for key in ('available_routers', 'administratively_up_links', 'routes')}
         assert snapshot['sha256'] == digest(physical)
         assert snapshot['routes'] == expected, (normalized['name'], index)
@@ -118,6 +118,17 @@ def verify(result, normalized):
     return len(plan)
 
 
+def check_explanation(binary, path, result, assertion_id):
+    explanation = subprocess.run([binary, 'explain', str(path), '--assertion', assertion_id],
+                                 capture_output=True, text=True, timeout=10)
+    assert explanation.returncode == (1 if result['status'] == 'fail' else 0), explanation.stderr
+    # Compare every snapshot heading with the independently verified records.
+    expected = [f'"{r["snapshot_id"]}": {r["status"]} ("{r["failure_scope"]}")'
+                for r in result['assertions'] if r['assertion_id'] == assertion_id]
+    headings = [line for line in explanation.stdout.splitlines() if line.startswith('"')]
+    assert expected and headings == expected, (path, assertion_id, headings, expected)
+
+
 def check_explain_rejections(binary, original, directory):
     def mislabel_endpoint(result, index, scope):
         record = result['assertions'][index]
@@ -163,6 +174,10 @@ def run(binary):
                   scenario('three-branches', 5, [(0, i, 1, 1) for i in (1, 2, 3)] +
                            [(i, 4, 1, 1) for i in (1, 2, 3)])]
         corpus += list(itertools.islice(cases(), 35))
+        # Keep the large, disconnected explain case that timed out under sanitizers
+        # even as new routing examples change its position in the shared corpus.
+        assert any(c['name'] == 'fragmented' and len(c['routers']) == len(c['prefixes']) == 16
+                   for c in corpus), 'missing fragmented N-1 explain regression'
         for case in corpus:
             case['assertions'] = [{'id': f'check-{i}-{j}', 'type': 'must_reach', 'source': router['id'],
                                    'destination': str(ipaddress.ip_network(prefix['prefix']).network_address),
@@ -171,7 +186,6 @@ def run(binary):
             # This authored failure must never accumulate into the generated sweep.
             case['events'] = [{'id': 'ignored', 'seq': 9, 'at_ns': 100,
                                'type': 'router_down', 'router': case['routers'][0]['id']}]
-            outputs = []
             for variant_index, variant in enumerate((case, permuted(case))):
                 if variant_index:
                     variant['assertions'].reverse()
@@ -180,22 +194,25 @@ def run(binary):
                 process = subprocess.run([binary, 'n-1', str(source), '--out', str(out)], capture_output=True, text=True, timeout=10)
                 assert process.returncode in (0, 1), process.stderr
                 raw = (out / 'result.json').read_bytes()
-                result = json.loads(raw)
-                normalized = subprocess.run([binary, 'validate', str(source), '--normalized'], capture_output=True, text=True, check=True)
-                tested = verify(result, json.loads(normalized.stdout))
+                normalized = subprocess.run([binary, 'validate', str(source), '--normalized'],
+                                            capture_output=True, text=True, timeout=10, check=True)
+                # The reversed declarations must yield the same two inputs to verify().
+                if variant_index == 0:
+                    original, scenario_text = raw, normalized.stdout
+                    result = json.loads(original)
+                    tested = verify(result, json.loads(scenario_text))
+                else:
+                    assert raw == original, f"canonical N-1 result changed: {case['name']}"
+                    assert normalized.stdout == scenario_text, f"normalized input changed: {case['name']}"
                 assert process.returncode == (1 if result['status'] == 'fail' else 0)
                 manifest = json.loads((out / 'run.json').read_text())
                 assert manifest['analysis_mode'] == 'n-1' and manifest['result_sha256'] == result['canonical_sha256']
                 assert manifest['completed_snapshots'] == tested + 1 and manifest['applied_events'] == tested
-                outputs.append(raw)
-                if case['assertions']:
-                    explanation = subprocess.run([binary, 'explain', str(out / 'result.json'), '--assertion', case['assertions'][0]['id']],
-                                                 capture_output=True, text=True, timeout=10)
-                    assert explanation.returncode == process.returncode, explanation.stderr
-                    assert 'source_outage' in explanation.stdout or report_has_unavailable_source(result, case['assertions'][0]['id'])
-            assert outputs[0] == outputs[1], case['name']
+            # The saved result is the only input to explain besides the assertion ID.
+            if case['assertions']:
+                check_explanation(binary, out / 'result.json', result, case['assertions'][0]['id'])
             if count == 0:
-                check_explain_rejections(binary, json.loads(outputs[0]), directory)
+                check_explain_rejections(binary, result, directory)
                 target = directory / 'run-0-0/result.json'
                 before = target.read_bytes()
                 process = subprocess.run([binary, 'n-1', str(source), '--out', str(target.parent)], capture_output=True, text=True)
@@ -208,11 +225,6 @@ def run(binary):
         for args in (['n-1'], ['n-1', str(source)], ['n-1', str(source), '--bad', 'out']):
             assert subprocess.run([binary, *args], capture_output=True).returncode == 2
     print(f'PASS independent N-1: {count} topologies, {total} isolated failures; full route oracle, witnesses, endpoint scopes, ECMP reductions, order invariance, CLI')
-
-
-def report_has_unavailable_source(result, assertion):
-    return any(r['snapshot_id'] == 'baseline' and r['assertion_id'] == assertion and r['status'] == 'fail'
-               for r in result['assertions'])
 
 
 if __name__ == '__main__':

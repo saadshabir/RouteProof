@@ -16,6 +16,7 @@ set(JSON_Install OFF CACHE BOOL "" FORCE)
 set(PICOSHA2_TEST OFF CACHE BOOL "" FORCE)
 set(PICOSHA2_EXAMPLE OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(yaml-cpp nlohmann_json PicoSHA2)
+target_precompile_headers(yaml-cpp PRIVATE <yaml-cpp/yaml.h>)
 
 if(CMAKE_GENERATOR MATCHES "^Ninja")
     execute_process(
@@ -87,6 +88,7 @@ target_link_libraries(routeproof_core PRIVATE
     nlohmann_json::nlohmann_json
     picosha2
 )
+target_precompile_headers(routeproof_core PRIVATE <nlohmann/json.hpp>)
 target_compile_definitions(routeproof_core
     PUBLIC ROUTEPROOF_VERSION="${PROJECT_VERSION}"
     PRIVATE ROUTEPROOF_BUILD_TYPE="$<CONFIG>"

@@ -108,7 +108,15 @@ void validate_coverage(const Json& result, bool incomplete) {
             requested == 0 || requested < size) {
             throw InputError("incomplete result reason/coverage mismatch");
         }
-    } else if (!size) { throw InputError("complete result must contain a snapshot"); }
+    } else {
+        if (!size) { throw InputError("complete result must contain a snapshot"); }
+        if (result.contains("incomplete_reason")) { throw InputError("complete result has an incomplete reason"); }
+        for (const auto* key : {"completed_snapshots", "requested_snapshots"}) {
+            if (result.contains(key) && count(result, key) != size) {
+                throw InputError(std::string(key) + " must match the complete snapshot count");
+            }
+        }
+    }
 
     if (result.contains("resilience")) {
         const auto& sweep = result.at("resilience");
@@ -221,8 +229,8 @@ void validate_plan(const Json& baseline, const SnapshotIndex& index, const Json&
     if (requested != count(sweep, "requested_cases")) { throw InputError("N-1 requested case count mismatch"); }
 }
 
-// Match the two impact lists independently. A withdrawn ECMP route belongs
-// in both lists. Each surviving baseline route must have a row or a loss.
+// A single outage cannot add reachability. Consume only matching baseline
+// keys and check both impact lists independently (a loss can also reduce ECMP).
 void validate_route_impacts(const Routes& baseline, const Routes& current, const Json& entry) {
     const auto& failure = entry.at("failure");
     const auto down = failure.at("kind") == "router" ? field(failure, "target") : Text{};
@@ -231,9 +239,12 @@ void validate_route_impacts(const Routes& baseline, const Routes& current, const
     auto loss = losses.begin(), reduction = reductions.begin(), remaining = current.begin();
     for (const auto& [key, route] : baseline) {
         const auto origin = field(*route, "origin");
-        if (key.first == down || origin == down) { continue; }
-        while (remaining != current.end() && remaining->first < key) { ++remaining; }
+        if (remaining != current.end() && remaining->first < key) { throw InputError("unexpected N-1 route"); }
         const bool reachable = remaining != current.end() && remaining->first == key;
+        if (key.first == down || origin == down) {
+            if (reachable) { throw InputError("N-1 route retained at a failed endpoint"); }
+            continue;
+        }
         if (reachable && field(*remaining->second, "origin") != origin) {
             throw InputError("N-1 route origin mismatch");
         }
@@ -245,6 +256,7 @@ void validate_route_impacts(const Routes& baseline, const Routes& current, const
         }
         const auto before = array(*route, "next_hops").size();
         const auto after = reachable ? array(*remaining->second, "next_hops").size() : 0;
+        if (reachable) { ++remaining; }
         if (before <= 1 || after >= before) { continue; }
         if (reduction == reductions.end() || reduction->first != key ||
             field(*reduction->second, "origin") != origin ||
@@ -256,6 +268,7 @@ void validate_route_impacts(const Routes& baseline, const Routes& current, const
         }
         ++reduction;
     }
+    if (remaining != current.end()) { throw InputError("unexpected N-1 route"); }
     if (loss != losses.end() || reduction != reductions.end()) {
         throw InputError("unexpected N-1 route impact");
     }

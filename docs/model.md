@@ -59,6 +59,15 @@ in plain text. Supply the source router ID and a canonical IPv4 address in a
 declared prefix. Invalid selectors exit 2. A completed lookup exits 0 even if
 the source or origin is down or the route is absent.
 
+The lookup uses the same routing limits as a full baseline. It computes
+routes only to the selected origin when conservative bounds guarantee
+that the entire baseline fits. With R routers, P prefixes and L links,
+those bounds are R × P route entries, 2 × L × P next-hop references and
+D × (R − 1) scratch references per source with D outgoing interfaces.
+The bounds count even unavailable routers and down links. If any bound
+exceeds its limit, RouteProof computes the full baseline. Actual exhaustion
+at any source or origin still exits 3.
+
 For a remote destination the report lists outgoing interfaces individually.
 It marks the installed next hops and shows the outgoing cost plus the
 neighbor's distance to the origin, before the stub cost. The reverse cost
@@ -186,10 +195,11 @@ Limit exhaustion or computation failure returns canonical `status: incomplete`, 
 
 - The baseline has no event. Each later snapshot matches its event in order, ID, sequence, digest and route counts. An applied event changes one component of the specified type and direction. A no-op preserves the previous snapshot digest.
 - Each N−1 case removes exactly its named component from the baseline. The retained cases follow the plan implied by the baseline and declared exclusions. The baseline failure list and each case’s network failures, preexisting failures and endpoint outages must match the assertion records.
-- Each snapshot has at most one route per router and prefix, even when all assertions pass or none were declared. For each N−1 case the reader checks the recorded route losses and ECMP reductions against the baseline and surviving endpoints, including the next-hop counts, reachability and redundancy flags.
+- Each snapshot has at most one route per router and prefix, even when all assertions pass or none were declared. An N−1 case may retain only baseline router/prefix pairs with the same origin. Routes whose source or origin failed must disappear. For surviving endpoints the reader checks route losses and ECMP reductions, including next-hop counts, reachability and redundancy flags.
 - Physical component lists use topology index order. The loader orders IDs lexically, but a topology constructed through the library may use a different order. Readers preserve the saved order for event changes and N−1 cases and reject empty or duplicate IDs.
 - All retained snapshots cover the same assertion IDs. Findings must match their assertion, scenario, snapshot and event. The reader checks the path source, route decisions, next hops, terminal action or failed edge, cycle closure and partition evidence against the saved state.
-- Assertion statuses agree with their findings. Complete run status follows the assertion outcomes, excluding generated endpoint outages. Incomplete results require a nonempty reason and consistent completed and requested counts. They may contain zero snapshots.
+- Assertion statuses agree with their findings. Complete run status follows the assertion outcomes, excluding generated endpoint outages.
+- A `pass` or `fail` result includes the baseline and omits `incomplete_reason`. If present, `completed_snapshots` and `requested_snapshots` must each equal the number of saved snapshots, including the baseline. An `incomplete` result requires a nonempty reason and both counts. The completed count matches the saved snapshots and may be zero. The requested count must be positive and at least the completed count.
 
 These checks establish internal consistency. Verifying physical link endpoints and the completeness of a partition frontier requires the original topology, which simulation and the independent reference checks use.
 

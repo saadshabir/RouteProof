@@ -119,8 +119,12 @@ repeated runs. Its sibling `run.json` records timing and provenance.
 
 ## Development and validation
 
-From a checkout, run `python3 tools/run.py test` for the test suite or
-`python3 tools/run.py demo --out results/diamond-demo` to check all six
+From a checkout, run `python3 tools/run.py test` with Python assertions
+enabled. CTest runs up to four groups at once by default. Set
+`CTEST_PARALLEL_LEVEL` to change the default or run
+`python3 tools/run.py test -j1` to run the groups serially.
+
+Run `python3 tools/run.py demo --out results/diamond-demo` to check all six
 snapshots and verify that two replays produce byte-identical results.
 
 Independent routing tests compare costs and complete next-hop sets against a

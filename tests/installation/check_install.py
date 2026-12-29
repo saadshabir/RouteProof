@@ -9,6 +9,9 @@ import subprocess
 import tarfile
 import tempfile
 
+if not __debug__:
+    raise SystemExit('Installation checks require assertions. Remove -O/-OO and unset PYTHONOPTIMIZE.')
+
 
 def check(prefix, working, version):
     binary = prefix / 'bin/routeproof'

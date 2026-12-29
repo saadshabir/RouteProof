@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Budgeted fresh-process measurements. All attempted cells keep a report row."""
 import argparse
+import copy
 import csv
 import hashlib
 import json
@@ -61,7 +62,8 @@ def checkout_provenance(root):
 
 def provenance(binary):
     entries = build_cache(binary)
-    checkout = checkout_provenance(source_checkout(entries))
+    source_root = source_checkout(entries)
+    checkout = checkout_provenance(source_root)
     dependencies = {}
     deps = Path(entries.get('FETCHCONTENT_BASE_DIR', binary.parent / '_deps'))
     for name in ('yaml-cpp', 'nlohmann_json', 'picosha2'):
@@ -85,7 +87,8 @@ def provenance(binary):
         ram = Path('/proc/meminfo').read_text()
         governor = Path('/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor')
         power = governor.read_text().strip() if governor.exists() else 'governor unavailable'
-    return {**checkout, 'harness': checkout_provenance(ROOT),
+    harness = copy.deepcopy(checkout) if source_root == ROOT else checkout_provenance(ROOT)
+    return {**checkout, 'harness': harness,
             'binary_path': str(binary), 'binary_sha256': sha(binary.read_bytes()),
             'compiler': capture([entries.get('CMAKE_CXX_COMPILER', 'c++'), '--version']),
             'cmake': capture(['cmake', '--version']), 'ninja': capture(['ninja', '--version']),

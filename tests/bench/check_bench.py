@@ -18,7 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools/bench'))
 from generate import MAX_JSON_NESTING, MAX_PROFILE_BYTES, Random, generate, read_json
-from run import execute, provenance, run_child, source_manifest, validate_profile
+from run import checkout_provenance, execute, provenance, run_child, source_manifest, validate_profile
 from compare_runs import compare, measurement_build, validate_run
 
 BINARY = str(Path(sys.argv.pop(1)).resolve())
@@ -238,6 +238,25 @@ class BenchTests(unittest.TestCase):
             self.assertEqual(result['status'], 'timeout')
             self.assertEqual(json.loads((Path(name) / 'finished/process.json').read_text()), result)
 
+    def test_provenance_samples_a_shared_checkout_once_per_call(self):
+        with tempfile.TemporaryDirectory() as name:
+            build = Path(name)
+            alias = build / 'source'
+            alias.symlink_to(ROOT, target_is_directory=True)
+            binary = build / 'routeproof'
+            binary.touch()
+            (build / 'CMakeCache.txt').write_text(f'CMAKE_HOME_DIRECTORY:INTERNAL={alias}\n'
+                                                  'CMAKE_PROJECT_NAME:STATIC=RouteProof\n')
+            with mock.patch('run.capture', return_value='available'), \
+                    mock.patch('run.checkout_provenance', wraps=checkout_provenance) as scan:
+                for attempt in (1, 2):
+                    host = provenance(binary)
+                    self.assertEqual(scan.call_count, attempt)
+                    scan.assert_called_with(ROOT)
+                    keys = ('source_root', 'source_revision', 'git_status', 'source_inputs')
+                    self.assertEqual(host['harness'], {key: host[key] for key in keys})
+                    self.assertIsNot(host['source_inputs']['files'], host['harness']['source_inputs']['files'])
+
     def test_external_binary_provenance_uses_its_cmake_checkout(self):
         with tempfile.TemporaryDirectory() as name:
             source = (Path(name) / 'external source').resolve()
@@ -272,6 +291,7 @@ class BenchTests(unittest.TestCase):
                 host = provenance(binary)
             self.assertIsNone(host['source_root'])
             self.assertIsNone(host['source_inputs'])
+            self.assertEqual(host['harness']['source_root'], str(ROOT))
 
     def test_multi_config_provenance_uses_only_declared_configuration_directories(self):
         with tempfile.TemporaryDirectory() as name:

@@ -94,9 +94,25 @@ class LauncherTests(unittest.TestCase):
         os.environ['PRIVATE_TEST_TOKEN'] = 'do-not-save-secret'
         self.build_once()
         self.assertNotIn('do-not-save-secret', launcher.STAMP.read_text())
-        for key in ('PWD', 'OLDPWD', 'SHLVL', '_'):
+        for key in ('PWD', 'OLDPWD', 'SHLVL', '_', 'CODEX_TOOL_CALL_ID'):
             os.environ[key] = 'shell-bookkeeping'
         self.assertEqual(len(self.build_once()), 1)
+        os.environ['CODEX_TOOL_CALL_ID'] = 'another-call'
+        self.assertEqual(len(self.build_once()), 1)
+        os.environ['CODEX_BUILD_OPTION'] = 'changed'
+        self.assertEqual(len(self.build_once()), 2)
+
+    def test_ctest_parallel_default_respects_environment_and_forwards_arguments(self):
+        with mock.patch.object(launcher.os, 'execvp', side_effect=SystemExit) as dispatch:
+            with self.assertRaises(SystemExit):
+                launcher.main(['test'])
+            self.assertEqual(os.environ['CTEST_PARALLEL_LEVEL'], '4')
+            os.environ['CTEST_PARALLEL_LEVEL'] = '2'
+            with self.assertRaises(SystemExit):
+                launcher.main(['test', '-j1', '-R', 'routing'])
+            self.assertEqual(os.environ['CTEST_PARALLEL_LEVEL'], '2')
+            dispatch.assert_called_with('ctest', ['ctest', '--test-dir', str(self.build), '--output-on-failure',
+                                                  '--no-tests=error', '-j1', '-R', 'routing'])
 
     def test_toolchain_file_and_compiler_replacement_invalidate(self):
         self.build_once()

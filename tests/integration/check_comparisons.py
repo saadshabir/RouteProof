@@ -10,6 +10,9 @@ import subprocess
 import sys
 import tempfile
 
+if not __debug__:
+    raise SystemExit('Comparison checks require assertions. Remove -O/-OO and unset PYTHONOPTIMIZE.')
+
 
 def cli(binary, *args, code=0):
     result = subprocess.run([binary, *map(str, args)], capture_output=True, text=True, timeout=20)
@@ -202,6 +205,25 @@ def check_result_validation(binary, diamond, replay, sweep, directory):
         rehash(document)
         write_json(path, document)
         reject()
+
+    # Complete runs can supply either or both counts, including the baseline.
+    for saved in (replay, sweep):
+        original = json.loads(saved.read_text())
+        size = len(original["snapshots"])
+        for counts in ({"requested_snapshots": size}, {"completed_snapshots": size},
+                       {"requested_snapshots": size, "completed_snapshots": size}):
+            doc = copy.deepcopy(original)
+            doc.update(counts)
+            rehash(doc)
+            write_json(path, doc)
+            summary = json.loads(cli(binary, "summary", path))
+            assert summary["completed_snapshots"] == summary["requested_snapshots"] == size
+            assert f"{size}/{size} snapshots" in cli(binary, "summary", path, "--human")
+
+        for key in ("requested_snapshots", "completed_snapshots"):
+            for value in (0, size + 1, float(size), str(size), True):
+                malformed(original, lambda d: d.update({key: value}))
+        malformed(original, lambda d: d.update(incomplete_reason="stopped early"))
 
     for suffix in (b"\0", b" \n\0{}", b"{}", b"\xff"):
         path.write_bytes(replay.read_bytes() + suffix)

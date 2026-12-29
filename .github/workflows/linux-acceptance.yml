@@ -68,14 +68,14 @@ jobs:
         run: |
           cmake --preset host-release
           cmake --build --preset host-release --parallel 4
-          ctest --test-dir build/host-release --output-on-failure | tee results/linux-acceptance/first-tests.txt
+          ctest --test-dir build/host-release --parallel 4 --output-on-failure --no-tests=error | tee results/linux-acceptance/first-tests.txt
           git clone --no-hardlinks . results/linux-clean-checkout
           sudo -E git config --global --add safe.directory "$PWD"
           sudo -E git config --global --add safe.directory "$PWD/results/linux-clean-checkout"
           cd results/linux-clean-checkout
           cmake --preset host-release
           cmake --build --preset host-release --parallel 4
-          ctest --test-dir build/host-release --output-on-failure | tee ../linux-acceptance/second-tests.txt
+          ctest --test-dir build/host-release --parallel 4 --output-on-failure --no-tests=error | tee ../linux-acceptance/second-tests.txt
       - name: Capture first live matrix and Linux memory samples
         run: |
           python3 tools/bench/run.py --binary build/host-release/routeproof --profile benchmarks/profiles/sparse-small.json --out results/linux-acceptance/first/bench-small

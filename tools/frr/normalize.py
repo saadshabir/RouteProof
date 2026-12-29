@@ -157,9 +157,18 @@ def normalize_kernel(router, raw, mapping):
     for value in raw:
         require(isinstance(value, dict), "invalid kernel route row")
         destination = value.get("dst")
+        require(isinstance(destination, str) and destination,
+                f"invalid kernel route destination: {destination!r}")
+        if destination == "default":
+            continue
         # iproute2 prints host destinations without /32.
-        if destination and destination != "default":
-            destination = str(ipaddress.IPv4Network(destination))
+        try:
+            prefix = str(ipaddress.IPv4Network(destination))
+        except ValueError as error:
+            raise ObservationError(f"invalid kernel route destination: {destination!r}") from error
+        require("/" not in destination or destination == prefix,
+                f"noncanonical kernel route destination: {destination!r}")
+        destination = prefix
         if destination not in mapping["prefixes"]:
             continue
         action = value.get("type", "unicast")

@@ -1,6 +1,7 @@
 #include "routeproof/forwarding/table.hpp"
 #include "routeproof/input/scenario_loader.hpp"
 #include "routeproof/output/baseline.hpp"
+#include "routeproof/output/human.hpp"
 #include "routeproof/output/simulation.hpp"
 #include <algorithm>
 #include <iostream>
@@ -153,6 +154,24 @@ void check_early_forwarding_limits() {
     // At both exact table limits, r0 and r1 fit. A tighter scratch limit
     // then rejects r2 on its direct links, before any duplicate merges.
     require_routing_limit(topology, state, {4'000, 4'002'000, 2'001}, "SPF scratch next-hop budget exceeded");
+}
+void check_lookup_budget() {
+    using namespace routeproof;
+    model::Scenario scenario;
+    scenario.routers = {{"a", 1, true}, {"b", 2, true}, {"c", 3, true}};
+    // The selected connected route fits, but the unrelated b prefixes
+    // require 2,001 x 2,000 logical next hops at a.
+    for (unsigned i = 0; i < 2'001; ++i) {
+        const auto id = "l" + std::to_string(i);
+        scenario.links.push_back({id, 0, 1, 1, 1, true, id + "@a", id + "@b"});
+    }
+    scenario.prefixes.push_back({{{0x0a000000U}, 32}, 2, 1});
+    for (unsigned i = 1; i <= 2'000; ++i) {
+        scenario.prefixes.push_back({{{0x0a000000U + i}, 32}, 1, 1});
+    }
+    const auto topology = model::build_topology(std::move(scenario));
+    rejects<spf::ResourceLimit>([&] { (void)output::describe_route(topology, "c", {0x0a000000U}); },
+            "single lookup bypassed the full baseline next-hop budget");
 }
 void check_sparse_hub() {
     using namespace routeproof;
@@ -364,6 +383,7 @@ int main(int argc, char** argv) {
         check_prefix_order();
         check_source_scratch_limits();
         check_early_forwarding_limits();
+        check_lookup_budget();
         check_sparse_hub();
         check_mixed_spf_workspace();
         check_unavailable_sources();

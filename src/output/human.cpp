@@ -1,6 +1,6 @@
 #include "routeproof/output/human.hpp"
 #include "result_document.hpp"
-#include "routeproof/forwarding/table.hpp"
+#include "forwarding/lookup.hpp"
 #include "routeproof/input/scenario_loader.hpp"
 
 #include <algorithm>
@@ -255,7 +255,7 @@ std::string describe_route(const model::Topology& topology, Text source, model::
     const auto& attachment = scenario.prefixes[*prefix];
     const auto& origin = scenario.routers[attachment.origin];
     const auto from = router->second;
-    const auto tables = forwarding::compute(topology, spf::initial_state(topology));
+    const auto tables = forwarding::baseline_for_origin(topology, attachment.origin);
     const auto* route = forwarding::lookup(tables, from, *prefix);
     std::ostringstream out;
     out << "Baseline  " << source << " -> " << destination.to_string() << " in "
