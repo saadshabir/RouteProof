@@ -9,6 +9,11 @@ clean source reproduction are recorded in [native evidence](../evidence/bench/be
 and a clean reproduction for the 16-router small workload. Scenario processing measures converged snapshots; these times
 are not network convergence, detection delays, or outage durations.
 
+The [compact N−1 proposal](compact-n-1.md) measures how much route evidence
+can fit under the output limit. Its offline experiment compares the default
+ring-64 cutoff with a complete 128-failure reference and checks reconstruction
+against the original v1 bytes.
+
 On 2026-10-08, SPF buffer reuse, no-op table reuse and direct snapshot JSON
 construction reduced simulation medians by 21–40% across 14 completed cells of
 the unchanged scaling profile. The 256-router chain's core median fell from

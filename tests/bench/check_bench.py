@@ -20,6 +20,10 @@ sys.path.insert(0, str(ROOT / 'tools/bench'))
 from generate import MAX_JSON_NESTING, MAX_PROFILE_BYTES, Random, generate, read_json
 from run import checkout_provenance, execute, provenance, run_child, source_manifest, validate_profile
 from compare_runs import compare, measurement_build, validate_run
+sys.path.insert(0, str(ROOT / 'tools/bench/compact_n1'))
+from measure import measure, parse_args as parse_compact_args
+from draft import expand
+from check_replay import add_result_hashes, canonical, result_without_hashes
 
 BINARY = str(Path(sys.argv.pop(1)).resolve())
 HARNESS = [sys.executable, str(ROOT / 'tools/bench/run.py'), '--binary', BINARY]
@@ -27,6 +31,70 @@ PROFILE = read_json(ROOT / 'benchmarks/profiles/sparse-small.json')
 
 
 class BenchTests(unittest.TestCase):
+    def test_compact_shared_downstream(self):
+        source = ROOT / 'examples/shared-downstream.yaml'
+        scenario = json.loads(subprocess.check_output([BINARY, 'validate', source, '--normalized'], timeout=10))
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            run = subprocess.run([BINARY, 'n-1', source, '--out', tmp / 'full'], capture_output=True, timeout=10)
+            self.assertEqual(run.returncode, 1, run.stderr)
+            raw = (tmp / 'full/result.json').read_bytes()
+            # The fixture label also runs the rehashed mutations and both early cutoffs.
+            restored = measure(raw, scenario, source.stem, None, None, cli_exit=run.returncode)
+            self.assertEqual(canonical(restored) + b'\n', raw)
+            with self.assertRaises(AssertionError):
+                measure(raw, scenario, 'wrong-exit', None, None, cli_exit=0)
+
+            # A consistent digest and exit code cannot establish the verdict.
+            forged = result_without_hashes(restored)
+            forged['status'] = 'pass'
+            add_result_hashes(forged)
+            false_pass = canonical(forged) + b'\n'
+            for label, exit_code in (('cli', 0), ('reference', None)):
+                with self.subTest(producer=label), self.assertRaises(AssertionError):
+                    measure(false_pass, scenario, label, None, None, cli_exit=exit_code)
+
+            # Stop one case short, keeping failures and their witness digests in the prefix.
+            partial = result_without_hashes(restored)
+            partial['snapshots'].pop()
+            partial['events'].pop()
+            partial['resilience']['cases'].pop()
+            partial['resilience']['completed_cases'] -= 1
+            count = len(partial['snapshots'])
+            partial.update(status='incomplete', incomplete_reason='snapshot budget exceeded',
+                           requested_snapshots=len(restored['snapshots']), completed_snapshots=count,
+                           assertions=partial['assertions'][:count * len(scenario['assertions'])])
+            add_result_hashes(partial)
+            interrupted = canonical(partial) + b'\n'
+            with self.assertRaises(AssertionError):
+                measure(interrupted, scenario, 'reference', None, None)
+            with self.assertRaises(AssertionError):
+                measure(interrupted, scenario, 'wrong-exit', None, None, cli_exit=1, expect_incomplete=True)
+            restored = measure(interrupted, scenario, 'partial', None, tmp, cli_exit=3, expect_incomplete=True)
+            self.assertEqual(canonical(restored) + b'\n', interrupted)
+
+            compact = json.loads((tmp / 'partial.json').read_bytes())
+            for field in ('scenario_name', 'model', 'scenario_sha256', 'events_sha256', 'assertions_sha256'):
+                with self.subTest(field=field):
+                    forged = result_without_hashes(compact)
+                    forged[field] = '0' * 64 if field.endswith('_sha256') else 'wrong'
+                    add_result_hashes(forged)
+                    with self.assertRaises(ValueError):
+                        expand(forged, scenario)
+
+    def test_compact_explicit_executables_override_path(self):
+        args = parse_compact_args(['./routeproof', '--reference', './n1-reference'])
+        for name, executable in [('routeproof', args.binary), ('n1-reference', args.reference)]:
+            with self.subTest(name=name), tempfile.TemporaryDirectory(prefix='compact build ') as build:
+                # Use --version to distinguish the local executable from a PATH collision.
+                shadow = Path(build) / 'bin'
+                shadow.mkdir()
+                (shadow / name).symlink_to(sys.executable)
+                (Path(build) / name).symlink_to(BINARY)
+                output = subprocess.check_output([executable, '--version'], cwd=build,
+                                                 env={**os.environ, 'PATH': str(shadow)}, timeout=10)
+                self.assertIn(b'RouteProof', output)
+
     def test_output_artifacts_reject_existing_entries_and_symlinks(self):
         source = ROOT / 'examples/diamond-failures.yaml'
         sentinel = b'preserve this file\n'
