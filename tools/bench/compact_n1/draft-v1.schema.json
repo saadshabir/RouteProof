@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:routeproof:draft:n-1-compact:1",
+  "title": "Proposed compact N-1 evidence, draft 1",
+  "description": "Experimental. Resolve urn:routeproof:result:1 against schemas/result-v1.schema.json. Coverage, deltas and digest consistency also require semantic validation.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "kind", "compact_version", "model", "scenario_name", "scenario_sha256",
+    "events_sha256", "assertions_sha256", "canonical_sha256", "status",
+    "plan", "assertion_ids", "requested_snapshots", "completed_snapshots",
+    "baseline", "deltas", "events", "assertions", "resilience"
+  ],
+  "properties": {
+    "kind": { "const": "n-1-compact" },
+    "compact_version": { "const": 1 },
+    "model": { "const": "ospf_spf_v1" },
+    "scenario_name": { "$ref": "urn:routeproof:result:1#/properties/scenario_name" },
+    "scenario_sha256": { "$ref": "urn:routeproof:result:1#/$defs/sha256" },
+    "events_sha256": { "$ref": "urn:routeproof:result:1#/$defs/sha256" },
+    "assertions_sha256": { "$ref": "urn:routeproof:result:1#/$defs/sha256" },
+    "canonical_sha256": { "$ref": "urn:routeproof:result:1#/$defs/sha256" },
+    "status": { "enum": ["pass", "fail", "incomplete"] },
+    "incomplete_reason": { "$ref": "urn:routeproof:result:1#/properties/incomplete_reason" },
+    "requested_snapshots": { "type": "integer", "minimum": 1 },
+    "completed_snapshots": { "type": "integer", "minimum": 0 },
+    "plan": {
+      "type": "array", "uniqueItems": true,
+      "items": { "$ref": "urn:routeproof:result:1#/$defs/failure_target" }
+    },
+    "assertion_ids": {
+      "type": "array", "uniqueItems": true,
+      "items": { "$ref": "urn:routeproof:result:1#/$defs/id" }
+    },
+    "baseline": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "$ref": "urn:routeproof:result:1#/$defs/snapshot",
+          "properties": {
+            "id": { "const": "baseline" },
+            "event_id": { "type": "null" },
+            "sequence": { "type": "null" }
+          }
+        }
+      ]
+    },
+    "deltas": {
+      "type": "array",
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["snapshot_id", "changed", "withdrawn"],
+        "properties": {
+          "snapshot_id": { "type": "string", "pattern": "^event-[1-9][0-9]*$" },
+          "changed": { "type": "array", "items": { "$ref": "urn:routeproof:result:1#/$defs/route" } },
+          "withdrawn": {
+            "type": "array",
+            "items": {
+              "type": "object", "additionalProperties": false,
+              "required": ["router", "prefix"],
+              "properties": {
+                "router": { "$ref": "urn:routeproof:result:1#/$defs/id" },
+                "prefix": { "$ref": "urn:routeproof:result:1#/$defs/ipv4_prefix" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "events": {
+      "type": "array",
+      "items": {
+        "$ref": "urn:routeproof:result:1#/$defs/event_result",
+        "properties": {
+          "at_ns": { "const": 0 }, "type": { "enum": ["link_down", "router_down"] },
+          "disposition": { "const": "applied" }
+        }
+      }
+    },
+    "assertions": {
+      "type": "array",
+      "items": { "$ref": "urn:routeproof:result:1#/$defs/assertion_result", "required": ["failure_scope"] }
+    },
+    "resilience": { "$ref": "urn:routeproof:result:1#/$defs/resilience" }
+  },
+  "if": { "properties": { "status": { "const": "incomplete" } } },
+  "then": { "required": ["incomplete_reason"] },
+  "else": {
+    "properties": {
+      "incomplete_reason": false, "baseline": { "type": "object" },
+      "completed_snapshots": { "minimum": 1 }
+    }
+  }
+}

@@ -83,6 +83,12 @@ def validate_finding(finding, assertion, state, snapshot, rows, result, command=
     assert finding['source'] == assertion['source'] and finding['destination'] == assertion['destination']
     assert finding['destination_prefix'] == prefix['prefix'] and finding['destination_origin'] == prefix['origin']
     assert finding['ecmp_quantifier'] == 'all'
+    reason = finding['kind']
+    assert finding['terminal_reason'] == reason
+    # The converged oracle accepts only endpoint outages and missing routes.
+    assert 'cycle_entry' not in finding
+    if reason != 'no_route':
+        assert not {'reachable_component', 'unreachable_origin', 'frontier'}.intersection(finding)
     assert finding['event_id'] == snapshot['event_id'] and finding['sequence'] == snapshot['sequence']
     assert finding['snapshot_sha256'] == snapshot['sha256']
     assert finding['scenario_sha256'] == result['scenario_sha256'] and finding['result_sha256'] == result['canonical_sha256']
@@ -97,8 +103,8 @@ def validate_finding(finding, assertion, state, snapshot, rows, result, command=
         route = rows.get((current, prefix['prefix']))
         assert step['route_decision'] == ({'kind': route['kind'], 'metric': route['metric']} if route else {'kind': 'absent'})
         hop = step['next_hop']
-        if 'action' in hop:
-            assert index == len(path)-1 and hop['action'] == finding['kind']
+        if index == len(path)-1:
+            assert hop == {'action': reason}
             continue
         assert route and hop in route['next_hops'] and current in up
         link = links[hop['link']]
@@ -106,12 +112,12 @@ def validate_finding(finding, assertion, state, snapshot, rows, result, command=
         assert hop['interface'] == f"{link['id']}@{current}"
         assert link.get('initial_state', 'up') == 'up' and hop['neighbor'] in up
         current = hop['neighbor']
-    reason = finding['kind']
     if reason == 'source_down':
         assert assertion['source'] not in up and len(path) == 1
     elif reason == 'destination_down':
         assert prefix['origin'] not in up and assertion['source'] in up and len(path) == 1
     elif reason == 'no_route':
+        assert assertion['source'] in up and prefix['origin'] in up
         assert (current, prefix['prefix']) not in rows
         expected_component, frontier = component(state, current)
         assert finding['reachable_component'] == expected_component and finding['frontier'] == frontier
@@ -207,7 +213,7 @@ def trace_cases(binary):
         yield case
 
 
-def check_explain_regressions(binary, original, directory):
+def check_explain_regressions(binary, original, normalized, directory):
     """Valid digests must not hide contradictory outcomes or missing coverage."""
     def explain(value):
         result = result_without_hashes(value)
@@ -235,12 +241,22 @@ def check_explain_regressions(binary, original, directory):
     finding = result['assertions'][2]['findings'][0]
     finding['kind'] = finding['terminal_reason'] = 'incomplete'
     broken.append(result)  # failed record must not conceal an incomplete finding
+    # Exercise the independent oracle and the CLI on the same rehashed witnesses.
+    assert original['assertions'][2]['findings'][0]['kind'] == 'no_route'
     for key, value in (('assertion_id', 'wrong-assertion'), ('event_id', 'wrong-event'),
                        ('sequence', 999), ('snapshot_sha256', '0'*64),
                        ('scenario_sha256', '0'*64), ('terminal_reason', 'loop'),
-                       ('kind', 'unsupported')):
-        result = copy.deepcopy(original)
+                       ('cycle_entry', 4), ('kind', 'unsupported')):
+        result = result_without_hashes(original)
         result['assertions'][2]['findings'][0][key] = value
+        add_result_hashes(result)
+        verify_hashes(result, normalized)
+        try:
+            verify(result, normalized)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError(f'replay oracle accepted mutated witness {key}')
         broken.append(result)
     result = copy.deepcopy(original)
     result['assertions'][2]['assertion_id'] = 'unselected-assertion'
@@ -341,7 +357,7 @@ def run(binaries):
                 assert explanation.returncode == 1 and 'frontier:' in explanation.stdout and 'destination_down' in explanation.stdout
                 unknown = subprocess.run([binaries[0], 'explain', str(target), '--assertion', 'unknown'],capture_output=True, text=True, timeout=10)
                 assert unknown.returncode == 2
-                check_explain_regressions(binaries[0], result, directory)
+                check_explain_regressions(binaries[0], result, json.loads(scenario_text), directory)
                 # Corrupted results, duplicate keys, and unsupported schema fail explicitly.
                 for broken in (original.decode().replace('"status":"fail"', '"status":"pass"', 1),
                                '{"schema_version":1,"schema_version":1}', '{"schema_version":2,"model":"ospf_spf_v1"}', '['*130 + '0' + ']'*130):
